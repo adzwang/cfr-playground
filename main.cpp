@@ -2,6 +2,8 @@
 #include <vector>
 #include <random>
 
+#include "strategy.hpp"
+
 /*
 - For each player, initialise all cumulative regrets to 0.
 - For some number of iterations:
@@ -13,7 +15,7 @@
 - Return the average strategy profile, i.e. the strategy profile sum divided by the number of iterations.
 */
 
-class RPSRegretMatcher {
+class RPSRegretMatcher : public Strategy {
 public:
     static constexpr int NUM_ACTIONS = 3;
 
@@ -21,9 +23,9 @@ public:
     std::vector<double> strategy;
     // we keep him around for the average strategy later
     std::vector<double> strategy_sum;
-    std::vector<double> opponent_strategy;
+    std::vector<double> action_utility;
 
-    RPSRegretMatcher() : regret_sum(NUM_ACTIONS), strategy(NUM_ACTIONS), strategy_sum(NUM_ACTIONS), opponent_strategy{0.3, 0.4, 0.3} {}
+    RPSRegretMatcher() : regret_sum(NUM_ACTIONS), strategy(NUM_ACTIONS), strategy_sum(NUM_ACTIONS), action_utility(NUM_ACTIONS) {}
 
     int get_action(const std::vector<double>& probabilities) {
         double r = uniform(gen);
@@ -43,23 +45,31 @@ public:
     }
 
     void train(int iters) {
-        std::vector<double> action_utility(NUM_ACTIONS);
-
         for (int i = 0; i < iters; i++) {
-            // get regret-matched mixed-strategy actions
-            std::vector<double>& probabilities = get_strategy();
-            int my_action = get_action(probabilities);
-            int other_action = get_action(opponent_strategy);
+            take_training_step();
+        }
+    }
 
-            // compute action utilities
-            action_utility[other_action] = 0; // draws have 0 utility
-            action_utility[(other_action + 1 + 3) % NUM_ACTIONS] = 1; // the winner has +1 utility
-            action_utility[(other_action - 1 + 3) % NUM_ACTIONS] = -1; // the loser has -1 utility
+    void take_training_step() {
+        // get regret-matched mixed-strategy actions
+        std::vector<double>& probabilities = get_strategy();
 
-            // accumulate action regrets
-            for (int a = 0; a < NUM_ACTIONS; a++) {
-                regret_sum[a] += action_utility[a] - action_utility[my_action];
-            }
+        // accumulate for average (taken out of get_strategy in multiplayer format)
+        for (int a = 0; a < NUM_ACTIONS; a++) {
+            strategy_sum[a] += probabilities[a];
+        }
+
+        int my_action = get_action(probabilities);
+        int other_action = get_action(opponent_strategy->get_strategy());
+
+        // compute action utilities
+        action_utility[other_action] = 0; // draws have 0 utility
+        action_utility[(other_action + 1 + 3) % NUM_ACTIONS] = 1; // the winner has +1 utility
+        action_utility[(other_action - 1 + 3) % NUM_ACTIONS] = -1; // the loser has -1 utility
+
+        // accumulate action regrets
+        for (int a = 0; a < NUM_ACTIONS; a++) {
+            regret_sum[a] += action_utility[a] - action_utility[my_action];
         }
     }
 
@@ -82,13 +92,7 @@ public:
         return average_strategy;
     }
 
-
-private:
-    std::random_device rd;
-    std::mt19937 gen{rd()};
-    std::uniform_real_distribution<> uniform{0.0,1.0};
-
-    std::vector<double>& get_strategy() {
+    std::vector<double>& get_strategy() override {
         double normalising_sum = 0;
         // compute a regret-matched current strategy
         for (int a = 0; a < NUM_ACTIONS; a++) {
@@ -105,21 +109,42 @@ private:
 
                 strategy[a] = 1.0 / NUM_ACTIONS;
             }
-
-            strategy_sum[a] += strategy[a];
         }
 
         return strategy;
     }
+
+    void set_opponent_strategy(Strategy& strategy) {
+        opponent_strategy = &strategy;
+    }
+
+private:
+    std::random_device rd;
+    std::mt19937 gen{rd()};
+    std::uniform_real_distribution<> uniform{0.0,1.0};
+    Strategy* opponent_strategy;
 };
 
-int main() {
-    RPSRegretMatcher trainer{};
-    trainer.train(1000000);
-
-    for (const auto elem : trainer.get_average_strategy()) {
+void print_strategy(std::vector<double> strategy) {
+    for (const auto elem : strategy) {
         std::cout << elem << ' ';
     }
-    
+
     std::cout << std::endl;
+}
+
+int main() {
+    RPSRegretMatcher trainer1{};
+    RPSRegretMatcher trainer2{};
+
+    trainer1.set_opponent_strategy(trainer2);
+    trainer2.set_opponent_strategy(trainer1);
+
+    for (int i = 0; i < 10000000; i++) {
+        trainer1.take_training_step();
+        trainer2.take_training_step();
+    }
+
+    print_strategy(trainer1.get_average_strategy());
+    print_strategy(trainer2.get_average_strategy());
 }

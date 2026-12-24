@@ -1,0 +1,19 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+
+cc_library(
+    name = "strategy",
+    hdrs = ["strategy.hpp"],
+)
+
+cc_library(
+    name = "regret_matcher_strategy",
+    srcs = ["regret_matcher_strategy.cpp"],
+    hdrs = ["regret_matcher_strategy.hpp"],
+    deps = [":strategy"],
+)
+
+cc_binary(
+    name = "rps",
+    srcs = ["rps.cpp"],
+    deps = [":regret_matcher_strategy"],
+)

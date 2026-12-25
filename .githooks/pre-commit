@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Checks that staged C++ files are formatted. If any aren't, formats them in the
+# working tree and aborts, so the changes can be inspected and restaged.
+# Enable once per clone: git config core.hooksPath .githooks
+set -euo pipefail
+
+PATH="$PATH:$HOME/.local/bin"
+if ! command -v clang-format >/dev/null; then
+    echo "pre-commit: clang-format not found. Install it with: uv tool install clang-format" >&2
+    exit 1
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+git diff --cached --name-only -z --diff-filter=ACMR -- '*.cpp' '*.hpp' >"$tmp/files"
+
+unformatted=()
+while IFS= read -r -d '' file; do
+    # Check the staged version, since that is what would be committed.
+    git show ":$file" >"$tmp/staged"
+    clang-format --style=file --assume-filename="$file" <"$tmp/staged" >"$tmp/formatted"
+    if ! cmp -s "$tmp/staged" "$tmp/formatted"; then
+        unformatted+=("$file")
+        if [[ -f $file ]]; then
+            clang-format --style=file -i -- "$file"
+        fi
+    fi
+done <"$tmp/files"
+
+if ((${#unformatted[@]})); then
+    {
+        echo "pre-commit: commit aborted. These staged files weren't formatted:"
+        printf '  %s\n' "${unformatted[@]}"
+        echo "They are now formatted in your working tree, but not staged."
+        echo "Inspect with 'git diff', then 'git add' them and commit again."
+    } >&2
+    exit 1
+fi

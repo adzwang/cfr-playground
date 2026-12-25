@@ -1,25 +1,3 @@
-/*
-pure strategies: any 100a + 10b + c for a + b + c = 5, a b c positive
-
-then we just write up as normal, we should use an array though of 500 size
-
-encodings as ints
-
-3 ways to send 5 people
-3 ways to send 4 people, 1 person
-3 ways to send 3 people,. 1 
-
-s n
-let's say 1 1 has one
-2 1 has one
-2 2 has 3
-3 1 has one
-3 2 has 4
-3 3 has 3 ways to send 3 people
-then, we can split into n-1, n
-
-*/
-
 #include <algorithm>
 #include <cmath>
 #include <iostream>

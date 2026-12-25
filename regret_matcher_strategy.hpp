@@ -3,8 +3,8 @@
 #include "strategy.hpp"
 
 #include <cassert>
-#include <vector>
 #include <random>
+#include <vector>
 
 class RegretMatcherStrategy : public Strategy {
 public:
@@ -57,7 +57,7 @@ protected:
 private:
     std::random_device rd;
     std::mt19937 gen{rd()};
-    std::uniform_real_distribution<> uniform{0.0,1.0};
+    std::uniform_real_distribution<> uniform{0.0, 1.0};
 
     std::vector<double> strategy_sum;
     std::vector<double> strategy;

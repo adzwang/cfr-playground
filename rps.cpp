@@ -1,6 +1,6 @@
 #include <iostream>
-#include <vector>
 #include <random>
+#include <vector>
 
 #include "regret_matcher_strategy.hpp"
 
@@ -25,9 +25,9 @@ public:
 
     void accumulate_regrets(int my_action, int other_action) override {
         // compute action utilities
-        action_utility[other_action] = 0; // draws have 0 utility
-        action_utility[(other_action + 1 + 3) % NUM_ACTIONS] = 1; // the winner has +1 utility
-        action_utility[(other_action - 1 + 3) % NUM_ACTIONS] = -1; // the loser has -1 utility
+        action_utility[other_action] = 0;                           // draws have 0 utility
+        action_utility[(other_action + 1 + 3) % NUM_ACTIONS] = 1;   // the winner has +1 utility
+        action_utility[(other_action - 1 + 3) % NUM_ACTIONS] = -1;  // the loser has -1 utility
 
         // accumulate action regrets
         for (int action = 0; action < NUM_ACTIONS; action++) {
@@ -35,7 +35,6 @@ public:
         }
     }
 };
-
 
 int main() {
     RPSRegretMatcher trainer1{};

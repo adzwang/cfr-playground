@@ -2,11 +2,15 @@
 
 #include <iostream>
 
-RegretMatcherStrategy::RegretMatcherStrategy(int num_actions) : NUM_ACTIONS{num_actions}, regret_sum(num_actions), strategy_sum(num_actions), strategy(num_actions) {}
+RegretMatcherStrategy::RegretMatcherStrategy(int num_actions)
+    : NUM_ACTIONS{num_actions},
+      regret_sum(num_actions),
+      strategy_sum(num_actions),
+      strategy(num_actions) {}
 
 std::vector<double>& RegretMatcherStrategy::get_strategy() {
     double normalising_sum = 0;
-    
+
     // compute a regret-matched current strategy
     for (int action = 0; action < NUM_ACTIONS; action++) {
         strategy[action] = regret_sum[action] > 0 ? regret_sum[action] : 0;
@@ -31,7 +35,7 @@ int RegretMatcherStrategy::get_action(const std::vector<double>& probabilities) 
     assert(probabilities.size() == NUM_ACTIONS);
 
     double r = uniform(gen);
-    
+
     int action = 0;
     double cumulative_probability = 0;
 

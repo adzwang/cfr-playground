@@ -1,0 +1,13 @@
+BasedOnStyle: Google
+Standard: Latest
+IndentWidth: 4
+AccessModifierOffset: -4
+ColumnLimit: 100
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortLoopsOnASingleLine: false
+DerivePointerAlignment: false
+PointerAlignment: Left
+# Keep each file's own header first and the include groups as written.
+IncludeBlocks: Preserve
+# Leave comments as written.
+ReflowComments: false

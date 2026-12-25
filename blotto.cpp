@@ -21,11 +21,11 @@ then, we can split into n-1, n
 */
 
 #include <algorithm>
-#include <vector>
 #include <cmath>
+#include <iostream>
 #include <ranges>
 #include <string>
-#include <iostream>
+#include <vector>
 
 #include "regret_matcher_strategy.hpp"
 
@@ -35,9 +35,9 @@ constexpr int N = 3;
 
 int choose(int n, int r) {
     if (r == 0) return 1;
-    if (r > n / 2) return choose(n, n - r); 
+    if (r > n / 2) return choose(n, n - r);
 
-    long res = 1; 
+    long res = 1;
     for (int k = 1; k <= r; ++k) {
         res *= n - k + 1;
         res /= k;
@@ -49,11 +49,15 @@ int choose(int n, int r) {
 int compute_num_actions(int S, int N) {
     return choose(N + S - 1, N - 1);
 }
-}
+}  // namespace
 
 class BlottoRegretMatcher : public RegretMatcherStrategy {
 public:
-    BlottoRegretMatcher(int S, int N) : RegretMatcherStrategy{compute_num_actions(S, N)}, S{S}, N{N}, allocations(std::move(get_allocations(S, N))) {
+    BlottoRegretMatcher(int S, int N)
+        : RegretMatcherStrategy{compute_num_actions(S, N)},
+          S{S},
+          N{N},
+          allocations(std::move(get_allocations(S, N))) {
         // all possible allocations have the same .size()
         std::sort(allocations.begin(), allocations.end());
     }
@@ -68,7 +72,9 @@ public:
 
     void print_allocations() {
         for (auto allocation : allocations) {
-            std::string result = allocation | std::views::transform([](int x) { return std::to_string(x); }) |  std::views::join_with(',') | std::ranges::to<std::string>();
+            std::string result = allocation |
+                                 std::views::transform([](int x) { return std::to_string(x); }) |
+                                 std::views::join_with(',') | std::ranges::to<std::string>();
             std::cout << result << ' ';
         }
         std::cout << std::endl;
@@ -83,15 +89,15 @@ private:
 
         auto go = [&allocations, &scratch](this auto self, int S, int N) {
             if (N == 1) {
-                scratch[N-1] = S;
+                scratch[N - 1] = S;
                 allocations.push_back(scratch);
 
                 return;
             }
-    
+
             for (int i = 0; i <= S; i++) {
-                scratch[N-1] = i;
-                self(S - i, N-1);
+                scratch[N - 1] = i;
+                self(S - i, N - 1);
             }
         };
 
@@ -130,9 +136,7 @@ public:
         strategy[strategy.size() - 1] = 1;
     }
 
-    std::vector<double>& get_strategy() override {
-        return strategy;
-    }
+    std::vector<double>& get_strategy() override { return strategy; }
 
 private:
     std::vector<double> strategy;

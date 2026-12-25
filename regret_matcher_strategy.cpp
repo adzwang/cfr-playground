@@ -92,6 +92,11 @@ void RegretMatcherStrategy::set_opponent_strategy(Strategy& strategy) {
 
 void print_strategy(std::vector<double> strategy) {
     for (const auto elem : strategy) {
+        if (elem < 1e-5) {
+            std::cout << 0 << ' ';
+            continue;
+        }
+
         std::cout << elem << ' ';
     }
 

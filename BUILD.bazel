@@ -1,5 +1,16 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 
+config_setting(
+    name = "opt_mode",
+    values = {"compilation_mode": "opt"},
+)
+
+# -O3 for optimised builds only, so `-c dbg` stays unoptimised.
+COPTS = select({
+    ":opt_mode": ["-O3"],
+    "//conditions:default": [],
+})
+
 cc_library(
     name = "strategy",
     hdrs = ["strategy.hpp"],
@@ -8,6 +19,7 @@ cc_library(
 cc_library(
     name = "regret_matcher_strategy",
     srcs = ["regret_matcher_strategy.cpp"],
+    copts = COPTS,
     hdrs = ["regret_matcher_strategy.hpp"],
     deps = [":strategy"],
 )
@@ -15,5 +27,13 @@ cc_library(
 cc_binary(
     name = "rps",
     srcs = ["rps.cpp"],
+    copts = COPTS,
+    deps = [":regret_matcher_strategy"],
+)
+
+cc_binary(
+    name = "blotto",
+    srcs = ["blotto.cpp"],
+    copts = COPTS,
     deps = [":regret_matcher_strategy"],
 )

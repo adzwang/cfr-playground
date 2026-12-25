@@ -49,6 +49,8 @@ public:
     void set_opponent_strategy(Strategy& strategy);
 
 protected:
+    int NUM_ACTIONS;
+
     Strategy* opponent_strategy;
     std::vector<double> regret_sum;
 
@@ -59,8 +61,6 @@ private:
 
     std::vector<double> strategy_sum;
     std::vector<double> strategy;
-
-    int NUM_ACTIONS;
 };
 
 void print_strategy(std::vector<double> strategy);

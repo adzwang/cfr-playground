@@ -2,25 +2,25 @@
 
 #include <iostream>
 
-RegretMatcherStrategy::RegretMatcherStrategy(int num_actions) : regret_sum(num_actions), strategy_sum(num_actions), strategy(num_actions), NUM_ACTIONS{num_actions} {}
+RegretMatcherStrategy::RegretMatcherStrategy(int num_actions) : NUM_ACTIONS{num_actions}, regret_sum(num_actions), strategy_sum(num_actions), strategy(num_actions) {}
 
 std::vector<double>& RegretMatcherStrategy::get_strategy() {
     double normalising_sum = 0;
     
     // compute a regret-matched current strategy
-    for (int a = 0; a < NUM_ACTIONS; a++) {
-        strategy[a] = regret_sum[a] > 0 ? regret_sum[a] : 0;
-        normalising_sum += strategy[a];
+    for (int action = 0; action < NUM_ACTIONS; action++) {
+        strategy[action] = regret_sum[action] > 0 ? regret_sum[action] : 0;
+        normalising_sum += strategy[action];
     }
 
     // add strategy profile to strategy profile sum
-    for (int a = 0; a < NUM_ACTIONS; a++) {
+    for (int action = 0; action < NUM_ACTIONS; action++) {
         if (normalising_sum > 0) {
-            strategy[a] /= normalising_sum;
+            strategy[action] /= normalising_sum;
         } else {
             // non-positive normalising sum: make the strategy uniform
 
-            strategy[a] = 1.0 / NUM_ACTIONS;
+            strategy[action] = 1.0 / NUM_ACTIONS;
         }
     }
 
@@ -32,18 +32,18 @@ int RegretMatcherStrategy::get_action(const std::vector<double>& probabilities) 
 
     double r = uniform(gen);
     
-    int a = 0;
+    int action = 0;
     double cumulative_probability = 0;
 
-    while (a < NUM_ACTIONS - 1) {
-        cumulative_probability += probabilities[a];
+    while (action < NUM_ACTIONS - 1) {
+        cumulative_probability += probabilities[action];
 
         if (r < cumulative_probability) break;
 
-        a++;
+        action++;
     }
 
-    return a;
+    return action;
 }
 
 void RegretMatcherStrategy::train(int iters) {
@@ -57,8 +57,8 @@ void RegretMatcherStrategy::take_training_step() {
     std::vector<double>& probabilities = get_strategy();
 
     // accumulate for average sum
-    for (int a = 0; a < NUM_ACTIONS; a++) {
-        strategy_sum[a] += probabilities[a];
+    for (int action = 0; action < NUM_ACTIONS; action++) {
+        strategy_sum[action] += probabilities[action];
     }
 
     int my_action = get_action(probabilities);
@@ -71,15 +71,15 @@ std::vector<double> RegretMatcherStrategy::get_average_strategy() {
     std::vector<double> average_strategy(NUM_ACTIONS);
     double normalising_sum = 0;
 
-    for (int a = 0; a < NUM_ACTIONS; a++) {
-        normalising_sum += strategy_sum[a];
+    for (int action = 0; action < NUM_ACTIONS; action++) {
+        normalising_sum += strategy_sum[action];
     }
 
-    for (int a = 0; a < NUM_ACTIONS; a++) {
+    for (int action = 0; action < NUM_ACTIONS; action++) {
         if (normalising_sum > 0) {
-            average_strategy[a] = strategy_sum[a] / normalising_sum;
+            average_strategy[action] = strategy_sum[action] / normalising_sum;
         } else {
-            average_strategy[a] = 1.0 / NUM_ACTIONS;
+            average_strategy[action] = 1.0 / NUM_ACTIONS;
         }
     }
 

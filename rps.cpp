@@ -30,8 +30,8 @@ public:
         action_utility[(other_action - 1 + 3) % NUM_ACTIONS] = -1; // the loser has -1 utility
 
         // accumulate action regrets
-        for (int a = 0; a < NUM_ACTIONS; a++) {
-            regret_sum[a] += action_utility[a] - action_utility[my_action];
+        for (int action = 0; action < NUM_ACTIONS; action++) {
+            regret_sum[action] += action_utility[action] - action_utility[my_action];
         }
     }
 };

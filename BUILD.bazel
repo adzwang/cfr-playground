@@ -1,4 +1,5 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 
 config_setting(
     name = "opt_mode",
@@ -36,4 +37,15 @@ cc_binary(
     srcs = ["blotto.cpp"],
     copts = COPTS,
     deps = [":regret_matcher_strategy"],
+)
+
+cc_binary(
+    name = "kuhn",
+    srcs = ["kuhn.cpp"],
+    copts = COPTS,
+)
+
+sh_binary(
+    name = "format",
+    srcs = ["tools/format.sh"],
 )

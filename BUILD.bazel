@@ -49,3 +49,9 @@ sh_binary(
     name = "format",
     srcs = ["tools/format.sh"],
 )
+
+cc_binary(
+    name = "dudo",
+    srcs = ["dudo.cpp"],
+    copts = COPTS,
+)

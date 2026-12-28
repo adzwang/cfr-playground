@@ -10,6 +10,7 @@
 
 #ifdef POKER_CUDA
 #include "gpu/terminals.hpp"
+#include "gpu/traversal.hpp"
 #endif
 
 #include <algorithm>
@@ -268,7 +269,8 @@ struct TrainingStorage {
     Values regret_sum;
     Values strategy_sum;
 
-    explicit TrainingStorage(size_t cells) : regret_sum(cells), strategy_sum(cells) {}
+    explicit TrainingStorage(size_t cells, bool device_regrets)
+        : regret_sum(device_regrets ? 0 : cells), strategy_sum(cells) {}
 };
 
 template <typename Real>
@@ -1135,11 +1137,17 @@ Result train_as(const Spot& spot, const SolveConfig& config, const Node& root,
     if constexpr (std::is_same_v<GameDeals, plo::Deals>)
         check_memory(result.stats.estimated_bytes, config);
 
-    TrainingStorage<Real> storage(execution.cells);
+    TrainingStorage<Real> storage(execution.cells, config.gpu_traversal);
     RootWorkers pool(plan.threads);
     Traversal<GameDeals, Real> tree(deals, runouts.get(), execution, storage, pool, plan);
 
 #ifdef POKER_CUDA
+    std::unique_ptr<plo::GpuTraversal> resident;
+    if constexpr (std::is_same_v<Real, float>) {
+        if (config.gpu_traversal)
+            resident = std::make_unique<plo::GpuTraversal>(execution.nodes, deals, runouts.get(),
+                                                           execution.cells, result.stats);
+    }
     if (config.gpu_terminals) tree.gpu = std::make_unique<plo::TerminalBatch>(result.stats);
 #endif
 
@@ -1171,8 +1179,15 @@ Result train_as(const Spot& spot, const SolveConfig& config, const Node& root,
             tree.sampled_update->average_weight = update.average_weight;
         }
 
-        for (Player player : {OOP, IP}) {
-            tree.traverse(player, Mode::Train, &update);
+#ifdef POKER_CUDA
+        if (resident) {
+            resident->iteration(update.positive_discount, update.negative_discount,
+                                update.average_weight, config.algorithm == Algorithm::CFRPlus);
+        } else
+#endif
+        {
+            for (Player player : {OOP, IP})
+                tree.traverse(player, Mode::Train, &update);
         }
 
         if (result.iterations <= config.averaging_delay) continue;
@@ -1181,6 +1196,12 @@ Result train_as(const Spot& spot, const SolveConfig& config, const Node& root,
 
         if (!checkpoint && result.iterations < config.max_iterations) continue;
 
+#ifdef POKER_CUDA
+        // Best response, EV and export always read the full average policy on the CPU.
+        if constexpr (std::is_same_v<Real, float>) {
+            if (resident) resident->download(storage.strategy_sum);
+        }
+#endif
         const double oop_response = evaluator.evaluate(OOP, Mode::BestResponse);
         const double ip_response = evaluator.evaluate(IP, Mode::BestResponse);
         result.exploitability = std::max(0.0, (oop_response + ip_response) / 2);
@@ -1243,14 +1264,19 @@ struct Batch {
 
 Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& mapping,
                  Batch* batch) {
-    if (config.gpu_terminals) {
+    if (config.gpu_terminals || config.gpu_traversal) {
 #ifndef POKER_CUDA
         throw std::invalid_argument(
-            "GPU terminals require bazel build --config=cuda //poker:river");
+            "CUDA training requires bazel build --config=cuda //poker:river");
 #endif
-        if (!config.fp32 || config.threads != 1 || config.sparse_reach || spot.game == Game::NLH)
+        if (!config.fp32 || config.sparse_reach || spot.game == Game::NLH)
+            throw std::invalid_argument("CUDA training requires Omaha FP32 and dense reach");
+        if (config.gpu_terminals && config.threads != 1)
+            throw std::invalid_argument("GPU terminals require one CPU worker");
+        if (config.gpu_traversal && (config.gpu_terminals || config.sample_rivers))
             throw std::invalid_argument(
-                "GPU terminals require Omaha FP32, one CPU thread and dense reach");
+                "GPU traversal uses exact chance and cannot combine with terminal-only mode or "
+                "sampling");
     }
 
     if (config.fp32 && spot.game == Game::NLH)

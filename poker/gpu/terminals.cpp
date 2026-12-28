@@ -2,12 +2,11 @@
 
 #include "terminals.hpp"
 
-#include "device.hpp"
-#include "layout.hpp"
+#include "../omaha_turn.hpp"
+#include "blockers.hpp"
 
 #include <algorithm>
 #include <bit>
-#include <unordered_map>
 
 namespace river::plo {
 
@@ -84,44 +83,103 @@ struct TerminalPlan {
     }
 };
 
-namespace {
 using gpu::Buffer;
 using gpu::check;
 
-const char source[] =
+const char terminal_source[] =
 #include "poker/gpu/terminals.inc"
     ;
 
+namespace {
+
 template <typename T>
-const T* address(const Buffer<T>& buffer) {
-    return reinterpret_cast<const T*>(buffer.address);
+CUdeviceptr append(std::vector<T>& rows, const std::vector<T>& data) {
+    const auto start = rows.size() * sizeof(T);
+    rows.insert(rows.end(), data.begin(), data.end());
+    return start;
 }
 
-struct DevicePlan {
-    Buffer<Segment> segments;
-    Buffer<int> columns;
-    Buffer<int> offsets;
-    Buffer<Query> queries;
-    Job job;
-    size_t prefix_count;
-
-    explicit DevicePlan(const TerminalPlan& plan)
-        : segments(plan.segments),
-          columns(plan.columns),
-          offsets(plan.offsets),
-          queries(plan.queries),
-          job{address(segments),
-              address(columns),
-              address(offsets),
-              address(queries),
-              plan.short_lists,
-              int(plan.segments.size()),
-              int(plan.offsets.size() - 1)},
-          prefix_count(plan.columns.size()) {}
+struct Location {
+    DevicePlan* plan;
+    CUdeviceptr segments, columns, offsets, queries;
 };
 
+}  // namespace
+
+void BoardPlans::upload(std::span<const Deals* const> boards, int hero) {
+    std::vector<Segment> lists;
+    std::vector<int> hands, starts;
+    std::vector<Query> lookups;
+    std::vector<Location> pending;
+
+    auto flush = [&] {
+        if (pending.empty()) return;
+        const auto& a = segments.emplace_back(lists);
+        const auto& b = columns.emplace_back(hands);
+        const auto& c = offsets.emplace_back(starts);
+        const auto& d = queries.emplace_back(lookups);
+        allocated += a.bytes + b.bytes + c.bytes + d.bytes;
+
+        for (const auto& entry : pending) {
+            auto& job = entry.plan->job;
+            job.segments = reinterpret_cast<const Segment*>(a.address + entry.segments);
+            job.columns = reinterpret_cast<const int*>(b.address + entry.columns);
+            job.offsets = reinterpret_cast<const int*>(c.address + entry.offsets);
+            job.queries = reinterpret_cast<const Query*>(d.address + entry.queries);
+        }
+
+        pending.clear();
+        lists.clear();
+        hands.clear();
+        starts.clear();
+        lookups.clear();
+    };
+
+    for (const auto* board : boards) {
+        auto [entry, added] = plans[hero].try_emplace(board);
+        if (!added) continue;
+
+        TerminalPlan plan(*board, hero);
+        auto& device = entry->second;
+        device.job.short_lists = plan.short_lists;
+        device.job.lists = int(plan.segments.size());
+        device.job.hands = int(plan.offsets.size() - 1);
+        device.prefix_count = plan.columns.size();
+        pending.push_back({&device, append(lists, plan.segments), append(hands, plan.columns),
+                           append(starts, plan.offsets), append(lookups, plan.queries)});
+
+        // Limit staging memory even when one board has a very wide range.
+        const size_t bytes = lists.size() * sizeof(Segment) + lookups.size() * sizeof(Query) +
+                             (hands.size() + starts.size()) * sizeof(int);
+        if (bytes >= 16 * 1024 * 1024) flush();
+    }
+    flush();
+}
+
+void BoardPlans::preload(const Deals& root, const Runouts* cards) {
+    std::vector<const Deals*> boards{&root};
+    auto collect = [&](auto& self, const Runouts* draws) -> void {
+        if (!draws) return;
+        for (const auto& branch : draws->branches) {
+            boards.push_back(&branch.deals);
+            self(self, branch.next.get());
+        }
+    };
+    collect(collect, cards);
+    for (int hero : {0, 1})
+        upload(boards, hero);
+}
+
+const DevicePlan& BoardPlans::get(const Deals* board, int hero) {
+    auto& cache = plans[hero];
+    if (auto it = cache.find(board); it != cache.end()) return it->second;
+    upload({&board, 1}, hero);
+    return cache.at(board);
+}
+
+namespace {
+
 constexpr size_t batch_limit = 512;
-constexpr size_t prefix_limit = 4 * 1024 * 1024;
 constexpr size_t row_limit = 512 * 1024;
 
 void reserve(std::unique_ptr<Buffer<float>>& buffer, size_t count) {
@@ -129,21 +187,15 @@ void reserve(std::unique_ptr<Buffer<float>>& buffer, size_t count) {
         buffer = std::make_unique<Buffer<float>>(std::bit_ceil(count));
 }
 
-void launch(CUfunction kernel, int width, int height, CUdeviceptr jobs, CUdeviceptr input,
-            CUdeviceptr output) {
-    void* args[] = {&jobs, &input, &output};
-    const int blocks = std::min(256, (width + 127) / 128);
-    check(cuLaunchKernel(kernel, blocks, height, 1, 128, 1, 1, 0, nullptr, args, nullptr));
-}
 }  // namespace
 
 struct TerminalBatch::Impl {
     SolveStats& stats;
     gpu::Context context;
-    gpu::Module module{source};
+    gpu::Module module{terminal_source};
     CUfunction scan = module.kernel("scan");
     CUfunction evaluate = module.kernel("evaluate");
-    std::array<std::unordered_map<const Deals*, DevicePlan>, 2> plans;
+    BoardPlans plans;
     Buffer<Job> device_jobs{batch_limit};
     std::unique_ptr<Buffer<float>> input, prefix, output;
     std::vector<Job> jobs;
@@ -155,12 +207,6 @@ struct TerminalBatch::Impl {
     size_t next = 0;
 
     explicit Impl(SolveStats& stats) : stats(stats) {}
-
-    const DevicePlan& plan(const Deals* board) {
-        auto& cache = plans[hero];
-        if (auto it = cache.find(board); it != cache.end()) return it->second;
-        return cache.try_emplace(board, TerminalPlan(*board, hero)).first->second;
-    }
 
     void refill() {
         next = 0;
@@ -174,7 +220,7 @@ struct TerminalBatch::Impl {
             const Terminal leaf = **cursor;
             if (leaf.reach.size() != leaf.board->initial[1 - hero].size())
                 throw std::logic_error("GPU reach width differs from the board's opponent range");
-            const auto& device = plan(leaf.board);
+            const auto& device = plans.get(leaf.board, hero);
             Job job = device.job;
 
             // A particularly wide range can still run as a single job.
@@ -195,8 +241,7 @@ struct TerminalBatch::Impl {
             prefixes += device.prefix_count;
             values += job.hands;
             hands = std::max(hands, job.hands);
-            const int warps = std::min(1024, job.lists - job.short_lists);
-            scan_width = std::max({scan_width, job.short_lists, 32 * warps});
+            scan_width = std::max(scan_width, device.scan_width());
             ++*cursor;
         }
 
@@ -208,8 +253,10 @@ struct TerminalBatch::Impl {
         results.resize(values);
         check(cuMemcpyHtoD(device_jobs.address, jobs.data(), jobs.size() * sizeof(Job)));
         check(cuMemcpyHtoD(input->address, reaches.data(), reaches.size() * sizeof(float)));
-        launch(scan, scan_width, jobs.size(), device_jobs.address, input->address, prefix->address);
-        launch(evaluate, hands, jobs.size(), device_jobs.address, prefix->address, output->address);
+        launch_rows(scan, scan_width, jobs.size(), device_jobs.address, input->address,
+                    prefix->address);
+        launch_rows(evaluate, hands, jobs.size(), device_jobs.address, prefix->address,
+                    output->address);
         check(cuMemcpyDtoH(results.data(), output->address, values * sizeof(float)));
         stats.gpu_batches++;
     }

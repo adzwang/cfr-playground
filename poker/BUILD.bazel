@@ -10,7 +10,7 @@ config_setting(
 # Embed the kernel so both bazel run and the standalone binary find it.
 genrule(
     name = "terminal_source",
-    srcs = ["gpu/layout.hpp", "gpu/terminals.cu"],
+    srcs = ["gpu/layout.hpp", "gpu/terminals.cu", "gpu/traversal.cu"],
     outs = ["gpu/terminals.inc"],
     cmd = """(echo 'R"cuda('; cat $(SRCS); echo ')cuda"') > $@""",
 )
@@ -39,7 +39,10 @@ cc_library(
         "traversal_plan.hpp",
     ] + select({
         ":cuda_enabled": [
+            "gpu/blockers.hpp",
             "gpu/device.hpp",
+            "gpu/traversal.cpp",
+            "gpu/traversal.hpp",
             "gpu/layout.hpp",
             "gpu/terminals.cpp",
             "gpu/terminals.hpp",

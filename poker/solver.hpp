@@ -112,6 +112,7 @@ struct SolveConfig {
     std::uint32_t seed = 1;
     bool fp32 = false;           // Omaha training only. Evaluate and export in double precision.
     bool gpu_terminals = false;  // CUDA batches of Omaha folds and showdowns during FP32 training
+    bool gpu_traversal = false;  // Keep the exact Omaha training passes on the GPU.
     bool estimate_only = false;  // Return sizing stats without allocating CFR arrays or training.
 };
 
@@ -120,6 +121,7 @@ struct SolveStats {
     std::array<size_t, 2> hands{};
     std::array<size_t, 2> policy_rows{};  // Private hands after any suit grouping
     size_t blocker_slots = 0;
+    size_t gpu_bytes = 0;  // Full traversal device buffers, excluding CUDA driver overhead
     size_t gpu_batches = 0;
     size_t gpu_folds = 0;
     size_t gpu_showdowns = 0;

@@ -50,6 +50,40 @@ optional `on_progress` callback. The integer overload still runs a fixed
 number of iterations. `Result::exploitability` and `Progress::exploitability`
 are in chips.
 
+## Training Omaha on an NVIDIA GPU
+
+The optional CUDA build uses the NVIDIA driver, CUDA headers and NVRTC on
+Linux or WSL. Set `CUDA_HOME` for a local toolkit or install the CUDA runtime
+and NVRTC Python packages. The regular CPU build has no CUDA dependency.
+
+```sh
+bazel build --config=cuda //poker:river
+bazel-bin/poker/river --game=plo5 AcKd8c7h2c 'rundown&ds' 'rundown&ss' \
+    100 400 standard 700 --algorithm=dcfr --target=0.001 --interval=25 \
+    --gpu-traversal --threads=12 --stats --summary
+python3 -B poker/benchmark/gpu/traversal.py
+bazel test --config=cuda //poker:gpu_test
+```
+
+Choose one GPU mode. Both use FP32 for training and double precision on the
+CPU for EV and best responses. The C++ API requires `fp32 = true` explicitly.
+Both modes support suit grouping and dense reach.
+
+* `--gpu-terminals` runs fold and showdown batches on the GPU with one CPU
+  worker traversing the tree. When solving from the turn it supports river sampling.
+* `--gpu-traversal` keeps regret matching, reach propagation, chance,
+  terminals and regret and strategy updates on the GPU. It enumerates every
+  public card or suit representative. At checkpoints the CPU downloads the
+  strategy sums. Here `--threads` controls CPU evaluation, subject to the
+  number of available subtrees.
+
+The full traversal stores rows for the expanded game on the device. Each board
+shares its blocker tables across histories. The CPU builds a temporary schedule
+by depth. The CPU memory estimate excludes that schedule, CUDA staging and VRAM.
+With `--stats`, `gpu_bytes` counts explicit device buffers for full traversal.
+The benchmark rotates the three modes and reports process wall time including
+startup and a separate iteration time including evaluation checkpoints.
+
 ## Benchmarks and verification
 
 The test targets use GoogleTest. To run one suite or case, use Bazel's test filter.

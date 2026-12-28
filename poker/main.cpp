@@ -143,6 +143,7 @@ int main(int argc, char** argv) try {
                    "--threads=1 --stats --full-precision  Omaha: --isomorphism --sparse --fp32\n"
                    "--target=0.001 (fraction of pot) --interval=100 --progress --summary\n"
                    "--gpu-terminals (CUDA build, Omaha FP32, one CPU worker)\n"
+                   "--gpu-traversal (CUDA build, exact Omaha FP32, CPU threads for evaluation)\n"
                    "--algorithm=cfr+|cfr|dcfr --delay=0 --linear\n"
                    "Omaha accepts 3 to 5 board cards. --turn-bets and --river-bets take "
                    "pot|standard|25,50,100\n"
@@ -158,6 +159,9 @@ int main(int argc, char** argv) try {
             spot.game = Game::PLO6;
         } else if (arg == "--game=nlh") {
             spot.game = Game::NLH;
+        } else if (arg == "--gpu-traversal") {
+            config.gpu_traversal = true;
+            config.fp32 = true;
         } else if (arg == "--gpu-terminals") {
             config.gpu_terminals = true;
             config.fp32 = true;
@@ -303,7 +307,8 @@ int main(int argc, char** argv) try {
                   << info.hands[1] << " representatives=" << info.policy_rows[0] << ","
                   << info.policy_rows[1] << " slots=" << info.blocker_slots
                   << " iteration_seconds=" << info.iteration_seconds;
-        if (config.gpu_terminals) {
+        if (config.gpu_traversal) std::cerr << " gpu_bytes=" << info.gpu_bytes;
+        if (config.gpu_terminals || config.gpu_traversal) {
             std::cerr << " gpu_batches=" << info.gpu_batches << " gpu_folds=" << info.gpu_folds
                       << " gpu_showdowns=" << info.gpu_showdowns;
         }

@@ -69,7 +69,7 @@ std::vector<std::string_view> split_list(std::string_view list) {
     }
 }
 
-std::vector<double> ip_raise_sizes(std::string_view list) {
+std::vector<double> raise_sizes(std::string_view list) {
     std::vector<double> multiples;
 
     for (auto size : split_list(list)) {
@@ -128,14 +128,16 @@ int main(int argc, char** argv) try {
         if (arg == "--help") {
             std::cout
                 << "Usage: bazel run //poker:river -- [BOARD OOP IP POT STACK BETS ITERATIONS "
-                   "[IP_RAISES]] [options]\n"
+                   "[RAISES]] [options]\n"
                    "--game=nlh|plo4|plo5|plo6  --memory-mib=2048 (Omaha estimate)\n"
                    "Ranges: all, @path or exact combos like AsAhKcKd:0.5,JsJh9s9h.\n"
                    "NLH accepts QQ+,AKs. Omaha accepts AA,QQ+&side<=8,rundown&ds.\n"
                    "Omaha suits: ss, ds, ts, rainbow, monotone, max-suit=3, suits=22,\n"
                    "top2=same, top2=different or pattern=abab (highest rank first).\n"
                    "Use --count BOARD RANGE to count Omaha combos. Bets: standard or 25,50,100.\n"
-                   "IP raises: click,2.5x,3x,4x,max (legal maximum always included).\n"
+                   "Raises: click,2.5x,3x,4x,max (legal maximum always included).\n"
+                   "Both seats at every turn raise, IP facing a lead on the river.\n"
+                   "click or 2x repeats the last increment. Larger sizes multiply the total.\n"
                    "--threads=1 --stats --full-precision  Omaha: --isomorphism --sparse\n"
                    "--target=0.001 (fraction of pot) --interval=100 --progress --summary\n"
                    "--algorithm=cfr+|cfr|dcfr --delay=0 --linear\n"
@@ -244,7 +246,7 @@ int main(int argc, char** argv) try {
         config.max_iterations = number(args[6]);
 
         if (args.size() == 8) {
-            spot.ip_raise_to = ip_raise_sizes(args[7]);
+            spot.ip_raise_to = raise_sizes(args[7]);
         }
     } else if (!args.empty()) {
         throw std::invalid_argument("Expected seven or eight spot arguments. See --help");

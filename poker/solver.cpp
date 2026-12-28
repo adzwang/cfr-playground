@@ -840,9 +840,12 @@ Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& 
         throw std::invalid_argument("DCFR uses quadratic averaging");
     }
 
-    if (config.max_iterations <= 0 || spot.pot <= 0 || spot.stack <= 0 || spot.bets.empty()) {
-        throw std::invalid_argument(
-            "Expected positive iterations, pot, stack and at least one bet");
+    if (config.max_iterations <= 0 || spot.pot <= 0 || spot.stack <= 0) {
+        throw std::invalid_argument("Expected positive iterations, pot and stack");
+    }
+
+    if (spot.street() == Street::River && spot.bets.empty()) {
+        throw std::invalid_argument("Expected at least one river bet");
     }
 
     if (config.sample_rivers && spot.street() != Street::Turn)
@@ -873,12 +876,12 @@ Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& 
 
     for (double multiple : spot.ip_raise_to) {
         if (!std::isfinite(multiple) || multiple < 2.0) {
-            throw std::invalid_argument("IP must raise to at least 2x the opening bet or jam");
+            throw std::invalid_argument("Expected click, a raise multiple of at least 2x or max");
         }
     }
 
     const auto start = std::chrono::steady_clock::now();
-    auto root = betting::build(spot);
+    auto root = betting::build(spot, config);
 
     if (spot.game == Game::NLH) {
         return train(spot, config, root, Deals(spot, config), start);

@@ -128,6 +128,9 @@ for CFR+, CFR, DCFR, averaging and stopping criteria.
 
 ## Betting tree
 
+This section covers the river. On the [turn](turn.md#turn), both seats
+can use the full raise menu throughout the betting round.
+
 Both players can check or open for 1/4, 1/3, 1/2, 2/3, 3/4 or the full pot.
 The solver rounds to whole chips, caps at the effective stack and merges
 duplicates. A custom list such as `25,50,100` specifies chip amounts.

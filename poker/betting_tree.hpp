@@ -30,6 +30,6 @@ struct Node {
     }
 };
 
-Node build(const Spot& spot);
+Node build(const Spot& spot, const SolveConfig& config);
 
 }  // namespace river::betting

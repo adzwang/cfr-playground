@@ -8,13 +8,12 @@ start with the supplied [weighted ranges](omaha.md#build-a-range).
 
 ```sh
 bazel run //poker:turn -- --game=plo4 AcKc8c7c 'AKQJ&ds' 'QJT9&ds' \
-    100 400 100 1000 max --algorithm=dcfr --isomorphism \
+    100 400 standard 1000 --algorithm=dcfr --isomorphism --threads=4 \
     --target=0.001 --interval=50 --stats --summary
 ```
 
-The positional numbers specify a pot of 100 chips, 400 behind, an opening
-bet of 100 chips and at most 1,000 iterations. `max` restricts raises to
-the maximum legal amount. This example checks for exploitability at or
+The example uses a pot of 100 chips, 400 behind, standard turn bets and
+raises, and at most 1,000 iterations. It checks for exploitability at or
 below 0.1 chips every 50 iterations. The target applies to this bet menu.
 
 `//poker:turn` is a Bazel alias for `//poker:river`. The shared executable
@@ -28,8 +27,40 @@ Output tables omit hands that cannot participate in a legal joint deal.
 
 ## Betting and stacks
 
-The initial bet menu takes absolute chips or `standard`. Following a call,
-the new pot is the old pot plus twice the matched contribution. Subtract
+### Turn
+
+With `standard`, either player can open for ¼, ⅓, ½, ⅔, ¾ or full pot.
+At 100 in the pot and 400 behind this gives 25, 33, 50, 67, 75 and 100.
+The larger fractions in the shared opening menu all cap at pot in Omaha.
+A stack of 52 instead gives 25, 33 and 52. Opening for 50 merges into
+the jam at the 95% threshold. You can also list chip amounts such as
+`25,50,100`. In C++, an empty `Spot::bets` selects standard turn sizes.
+
+Either seat can check-raise, raise a lead or re-raise as often as the
+stacks allow. The default menu is `click,2.5x,3x,4x,max`. The optional
+argument after the iteration count replaces it. For instance,
+`100 400 standard 1000 click,3x,max` keeps three raise options and
+`100 400 100 1000 max` gives a smaller pot-only tree.
+
+| Size | Facing 50 | Facing a raise from 50 to 125 |
+| --- | ---: | ---: |
+| `click` or `2x` | 100 | 200 |
+| `+1.5x` or `2.5x` | 125 | 313 |
+| `+2x` or `3x` | 150 | 375 |
+| `+3x` or `4x` | 200 | 400 |
+| `max` | 250 | 400 |
+
+These are total commitments on the turn. A click repeats the previous
+increment, so 50 → 125 adds 75 and the next click adds another 75.
+Larger multiples scale the opponent's total and round half chips up.
+The legal maximum is always included once. With starting pot P, opposing
+total B and starting stack S, it is `min(S, P + 3B)`. When a jam is legal,
+totals at or above 95% of S merge into it. A short all-in can be smaller
+than a full raise. Facing any all-in, the choices are fold and call.
+
+### River
+
+After a call, add twice the matched contribution to the turn pot. Subtract
 that contribution from each stack and reset the round's commitments.
 A check-through keeps the pot and stacks unchanged. OOP acts first again.
 
@@ -40,8 +71,9 @@ A check-through keeps the pot and stacks unchanged. OOP acts first again.
 | `--river-bets=standard` | The standard Omaha fractions, recalculated for the river pot |
 
 In C++, `Spot::river_bet_percent` defaults to `{100}`. An empty list selects
-the standard sizes. The same IP raise menu applies on both streets.
-The standard pot limit, stack cap and near-jam merge still apply.
+the standard sizes. The existing `Spot::ip_raise_to` field controls both
+seats on the turn and IP facing an OOP lead on the river. River check-raises
+and subsequent river raises use the legal maximum only.
 
 For example, a pot bet and call on a 100-chip turn with 400 behind leaves
 300 in the pot and 300 behind. A pot bet and repot to 400 followed by a call
@@ -116,7 +148,7 @@ Cross-spot reuse in `solve_batch` currently applies to river-only solves.
   independent training storage. It runs the same traversal for training,
   average policy evaluation and best responses. Workers split root actions.
 * [verify_turn.py](verification/verify_turn.py) independently enumerates
-  private deals and legal cards, reconstructs the pot-sized action menu and
+  private deals and legal cards, reconstructs the standard and pot-only menus and
   computes EV and best responses from the printed strategy. A best response
   chooses turn actions before the river is revealed, then may adapt to the
   public card. Each choice sums over the hidden opponent hands.

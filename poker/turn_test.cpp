@@ -47,6 +47,57 @@ TEST(Turn, EachDealHasItsOwnRemainingDeck) {
     }
 }
 
+TEST(Turn, StandardOpeningsAndRepeatedRaisesForEitherSeat) {
+    const Spot spot{.board = "2c2d6h8s",
+                    .ranges = {"QsQh3c4c", "AsAh3h4h"},
+                    .pot = 100,
+                    .stack = 400,
+                    .game = Game::PLO4};
+    const auto result = solve(spot, 1);
+
+    using Menu = std::vector<std::string>;
+    const Menu openings{"check", "bet-25", "bet-33", "bet-50", "bet-67", "bet-75", "bet-100"};
+    const Menu facing_lead{"fold",         "call",         "raise-to-100", "raise-to-125",
+                           "raise-to-150", "raise-to-200", "raise-to-250"};
+    const Menu facing_raise{"fold",         "call",         "raise-to-200",
+                            "raise-to-313", "raise-to-375", "raise-to-400"};
+
+    for (std::string path : {"root", "root/check"}) {
+        EXPECT_EQ(at(result, path).actions, openings);
+        path += "/bet-50";
+        EXPECT_EQ(at(result, path).actions, facing_lead);
+
+        path += "/raise-to-125";
+        EXPECT_EQ(at(result, path).actions, facing_raise);
+
+        // Repeat the 75-chip increment until only a short all-in is possible.
+        path += "/raise-to-200/raise-to-275/raise-to-350";
+        EXPECT_EQ(at(result, path).actions, (Menu{"fold", "call", "raise-to-400"}));
+        EXPECT_EQ(at(result, path + "/raise-to-400").actions, (Menu{"fold", "call"}));
+        EXPECT_EQ(at(result, path + "/call/river-Tc").actions, (Menu{"check", "bet-50"}));
+    }
+}
+
+TEST(Turn, CustomRaisesRespectPotCapAndMergeOnlyLegalJams) {
+    for (Game game : {Game::PLO4, Game::PLO5, Game::PLO6}) {
+        auto spot = heads_up(game);
+        spot.bets = {50};
+        spot.stack = 260;
+        spot.ip_raise_to = {2.0, 2.5, 4.96, 5.0};
+        const auto result = solve(spot, 1);
+
+        using Menu = std::vector<std::string>;
+        // A jam is still illegal even though the repot exceeds 95% of the stack.
+        EXPECT_EQ(
+            at(result, "root/check/bet-50").actions,
+            (Menu{"fold", "call", "raise-to-100", "raise-to-125", "raise-to-248", "raise-to-250"}));
+
+        // Now 250 merges into 260. The click repeats the last 50-chip increment.
+        EXPECT_EQ(at(result, "root/check/bet-50/raise-to-100").actions,
+                  (Menu{"fold", "call", "raise-to-150", "raise-to-260"}));
+    }
+}
+
 TEST(Turn, RiverMenuUsesNewPotAndStack) {
     auto spot = heads_up();
     spot.bets = {50};
@@ -150,6 +201,12 @@ TEST(Turn, RangeCountsAndMemoryGuard) {
     SolveConfig config;
     config.max_iterations = 1;
     config.omaha_memory_mib = 1;
+    auto deep = heads_up();
+    deep.stack = 1000000;
+    deep.bets = {1};
+    deep.ip_raise_to = {2.0};
+    EXPECT_THROW(solve(deep, config), std::invalid_argument);
+
     spot.ranges = {"AA&ds", "KK&ds"};
     EXPECT_THROW(solve(spot, config), std::invalid_argument);
     spot = heads_up(Game::PLO6);

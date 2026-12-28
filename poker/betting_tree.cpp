@@ -1,8 +1,10 @@
 #include "betting_tree.hpp"
 #include "omaha.hpp"
+#include "omaha_turn.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -87,24 +89,70 @@ struct Round {
         return chance;
     }
 
-    // IP can raise a lead by multiple sizes. Other raises use the legal maximum.
     std::set<Chips> raise_targets(Player player, Chips committed, Chips bet) const {
         if (bet == stack) return {};
 
         const Chips maximum = spot.game == Game::NLH ? stack : plo::pot_raise_to(pot, bet, stack);
         std::set<Chips> targets{maximum};
 
-        if (player == IP && committed == 0) {
-            for (double multiple : spot.ip_raise_to) {
-                const double target = std::round(bet * multiple);
+        // On the river only IP facing an opening lead uses the full menu.
+        // On the turn either seat can use it again after every full raise.
+        if (street == Street::River && (player != IP || committed != 0)) {
+            return targets;
+        }
 
-                if (target < maximum && (maximum < stack || target < all_in_cutoff(stack))) {
-                    targets.insert(static_cast<Chips>(target));
-                }
+        // Heads-up, our previous contribution is the amount they raised from.
+        // A click repeats that increment. A short all-in is already in targets.
+        const auto minimum = 2LL * bet - committed;
+        const Chips cutoff = maximum == stack ? all_in_cutoff(stack) : maximum;
+
+        for (double multiple : spot.ip_raise_to) {
+            const double target = multiple == 2.0 ? minimum : std::round(bet * multiple);
+
+            if (target >= minimum && target < cutoff) {
+                targets.insert(static_cast<Chips>(target));
             }
         }
 
         return targets;
+    }
+
+    bool opens_all_in(Chips bet) const {
+        const bool can_jam = spot.game == Game::NLH || stack <= pot;
+        return can_jam && bet >= all_in_cutoff(stack);
+    }
+
+    // A one-chip opening can generate a long chain of clicks and millions of
+    // branches before the solver's full memory estimate sees the built tree.
+    // Count non-all-in calls iteratively first. Both seats have the same tree.
+    void check_turn_budget(size_t budget_mib) const {
+        // Even the smallest river has two opening decisions and two responses,
+        // each with at least two actions. Use the same 48 copies as prepare_ranges.
+        constexpr size_t bytes_per_pair = 2 * plo::Runouts::max_rivers * 8 * sizeof(Node);
+        constexpr size_t mib = 1024 * 1024;
+        const size_t budget = std::min(budget_mib, std::numeric_limits<size_t>::max() / mib) * mib;
+        size_t remaining = budget / bytes_per_pair;
+        std::vector<std::pair<Chips, Chips>> pending;
+
+        for (Chips bet : bets) {
+            if (!opens_all_in(bet)) pending.emplace_back(0, bet);
+        }
+
+        while (!pending.empty()) {
+            auto [committed, bet] = pending.back();
+            pending.pop_back();
+
+            if (remaining == 0) {
+                throw std::invalid_argument(
+                    "Turn raises exceed the Omaha memory budget. Use larger openings, "
+                    "fewer raise sizes or adjust --memory-mib.");
+            }
+            remaining--;
+
+            for (Chips target : raise_targets(IP, committed, bet)) {
+                if (target < stack) pending.emplace_back(bet, target);
+            }
+        }
     }
 
     Node facing(Player player, Chips committed, Chips bet) const {
@@ -131,11 +179,10 @@ struct Round {
             node.add("check", finish_round(0));
         }
 
-        const bool can_jam = spot.game == Game::NLH || stack <= pot;
         bool jam_added = false;
 
         for (Chips bet : bets) {
-            if (can_jam && bet >= all_in_cutoff(stack)) {
+            if (opens_all_in(bet)) {
                 if (jam_added) continue;
 
                 bet = stack;
@@ -151,8 +198,18 @@ struct Round {
 
 }  // namespace
 
-Node build(const Spot& spot) {
-    const Round first{spot, spot.street(), spot.pot, spot.stack, spot.bets};
+Node build(const Spot& spot, const SolveConfig& config) {
+    Round first{spot, spot.street(), spot.pot, spot.stack, spot.bets};
+    std::vector<Chips> openings;
+
+    if (first.street == Street::Turn) {
+        if (first.bets.empty()) {
+            openings = standard_bets(spot.pot, spot.stack, spot.game);
+            first.bets = openings;
+        }
+        first.check_turn_budget(config.omaha_memory_mib);
+    }
+
     return first.open(Player::OOP);
 }
 

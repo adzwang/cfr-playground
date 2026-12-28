@@ -52,9 +52,11 @@ struct Spot {
     std::array<std::string, 2> ranges;  // Out of position (OOP), then in position (IP)
     Chips pot;                          // Chips already in the middle
     Chips stack;                        // Effective stack remaining per player
-    std::vector<Chips> bets;            // Allowed opening bets in chips for either player
+    std::vector<Chips> bets = {};  // Opening bets in chips. Empty selects standard on the turn.
 
-    // Multiples of an OOP lead. A click is 2x. The maximum legal raise is always offered.
+    // Both seats at every turn raise, IP facing a lead on the river.
+    // 2.0 means click (minimum raise). Larger multiples scale the opposing
+    // player's total this street. The legal maximum is always offered.
     std::vector<double> ip_raise_to = {2.0, 2.5, 3.0, 4.0};
     Game game = Game::NLH;
 

@@ -9,7 +9,7 @@ import subprocess
 from verify import POT, STACK, TOLERANCE, cards, read_output, require, score
 
 
-def replay(turn, weights, policy, k):
+def replay(turn, weights, policy, k, *, standard=False):
     deck = sorted(set(map("".join, product("23456789TJQKA", "cdhs"))) - set(cards(turn)))
     deals = [(a, b, x * y) for a, x in weights[0].items() for b, y in weights[1].items()
              if set(cards(a)).isdisjoint(cards(b))]
@@ -62,8 +62,17 @@ def replay(turn, weights, policy, k):
             if current:
                 menu = ["fold", "call"]
                 if current < left:
-                    pot_after_call = pot + current - paid[actor]
-                    menu.append(f"raise-to-{min(left, current + pot_after_call)}")
+                    call = current - paid[actor]
+                    maximum = min(left, current + pot + call)
+                    targets = {maximum}
+                    if standard and (not river or (actor == 1 and not paid[actor])):
+                        for extra in (call, (3 * current + 1) // 2, 2 * current, 3 * current):
+                            total = current + extra
+                            if total < maximum and (maximum < left or 100 * total < 95 * left):
+                                targets.add(total)
+                    menu.extend(f"raise-to-{t}" for t in sorted(targets))
+            elif standard and not river:
+                menu = ["check", "bet-25", "bet-33", "bet-50", "bet-67", "bet-75", "bet-100"]
             else:
                 menu = ["check", f"bet-{min(left, pot)}"]
 
@@ -110,12 +119,13 @@ def replay(turn, weights, policy, k):
     return (*ev, sum(gains) / 2)
 
 
-def check(binary, k, board, weights, options):
+def check(binary, k, board, weights, options, *, standard=False):
     ranges = [",".join(f"{h}:{w}" for h, w in side.items()) for side in weights]
-    command = [binary, f"--game=plo{k}", board, *ranges, str(POT), str(STACK), "100",
-               "15", "max", "--full-precision", *options]
+    menu = ["standard", "2"] if standard else ["100", "15", "max"]
+    command = [binary, f"--game=plo{k}", board, *ranges, str(POT), str(STACK),
+               *menu, "--full-precision", *options]
     policy, reported = read_output(subprocess.check_output(command, text=True))
-    expected = replay(board, weights, policy, k)
+    expected = replay(board, weights, policy, k, standard=standard)
     error = max(abs(x - y) for x, y in zip(expected, reported, strict=True))
     require(math.isfinite(error) and error < TOLERANCE, (command, expected, reported))
     print(f"PLO{k} {board} {' '.join(options)} {len(policy)} nodes, max error {error:.2g}")
@@ -125,6 +135,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     args = parser.parse_args()
+    check(args.binary, 4, "2c2d6h8s", [{"QsQh3c4c": 1}, {"AsAh3h4h": 1}],
+          ["--threads=2"], standard=True)
+
     for k in (4, 5, 6):
         weights = [{h[:2 * k]: w for h, w in side.items()} for side in (
             {"KcQcQsJd9d5s": 1, "AhAdTs9s6h4d": 0.25, "7c6c8h8d4c9s": 0.7},

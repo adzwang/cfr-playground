@@ -1,6 +1,7 @@
 #include "solver.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -10,6 +11,11 @@ namespace river {
 namespace {
 
 using enum Player;
+
+// Round the cutoff up so a whole-chip wager below the threshold stays separate.
+constexpr Chips all_in_cutoff(Chips stack) {
+    return (1LL * stack * ALL_IN_THRESHOLD_PERCENT + 99) / 100;
+}
 
 constexpr auto index_of(Player p) {
     return std::to_underlying(p);
@@ -206,15 +212,33 @@ struct Tree {
 
     explicit Tree(const Spot& s) : spot(s), deals(s), half(s.pot / 2.0) {}
 
+    // Only IP facing an opening bet has non-all-in sizes in this tree.
+    std::set<Chips> raise_targets(Player player, Chips committed, Chips bet) const {
+        if (bet == spot.stack) return {};
+
+        std::set<Chips> targets{spot.stack};
+
+        if (player == IP && committed == 0) {
+            for (double multiple : spot.ip_raise_to) {
+                const double target = std::round(bet * multiple);
+
+                if (target < all_in_cutoff(spot.stack)) {
+                    targets.insert(static_cast<Chips>(target));
+                }
+            }
+        }
+
+        return targets;
+    }
+
     Node facing(Player player, Chips committed, Chips bet) const {
         Node node(player);
 
         node.add("fold", Node(Node::Kind::Fold, (player == OOP ? -1 : 1) * (half + committed)));
         node.add("call", Node(Node::Kind::Showdown, half + bet));
 
-        if (bet < spot.stack) {
-            node.add("raise-to-" + std::to_string(spot.stack),
-                     facing(opponent(player), bet, spot.stack));
+        for (Chips target : raise_targets(player, committed, bet)) {
+            node.add("raise-to-" + std::to_string(target), facing(opponent(player), bet, target));
         }
 
         node.init(deals);
@@ -231,7 +255,16 @@ struct Tree {
             node.add("check", Node(Node::Kind::Showdown, half));
         }
 
+        bool jam_added = false;
+
         for (Chips bet : spot.bets) {
+            if (bet >= all_in_cutoff(spot.stack)) {
+                if (jam_added) continue;
+
+                bet = spot.stack;
+                jam_added = true;
+            }
+
             node.add("bet-" + std::to_string(bet), facing(opponent(player), 0, bet));
         }
 
@@ -328,6 +361,32 @@ struct Tree {
 };
 }  // namespace
 
+std::vector<Chips> standard_bets(Chips pot, Chips stack) {
+    if (pot <= 0 || stack <= 0) {
+        throw std::invalid_argument("Pot and stack must be positive");
+    }
+
+    constexpr std::pair<int, int> pot_fractions[] = {
+        {1, 4}, {1, 3}, {1, 2}, {2, 3}, {3, 4}, {1, 1}, {5, 4}, {3, 2}, {2, 1}, {3, 1},
+    };
+
+    std::vector<Chips> bets;
+
+    for (auto [numerator, denominator] : pot_fractions) {
+        // Round half chips up. An overbet can exceed the range of Chips before capping.
+        const auto amount = (1LL * pot * numerator + denominator / 2) / denominator;
+
+        if (amount >= all_in_cutoff(stack)) break;
+        if (amount == 0 || (!bets.empty() && bets.back() == amount)) continue;
+
+        bets.push_back(static_cast<Chips>(amount));
+    }
+
+    bets.push_back(stack);
+
+    return bets;
+}
+
 Result solve(const Spot& spot, IterationCount iterations) {
     if (iterations <= 0 || spot.pot <= 0 || spot.stack <= 0 || spot.bets.empty()) {
         throw std::invalid_argument(
@@ -340,6 +399,12 @@ Result solve(const Spot& spot, IterationCount iterations) {
         if (b <= 0 || b > spot.stack || !seen.insert(b).second) {
             throw std::invalid_argument(
                 "Bets must be unique, positive and no larger than the stack");
+        }
+    }
+
+    for (double multiple : spot.ip_raise_to) {
+        if (!std::isfinite(multiple) || multiple < 2.0) {
+            throw std::invalid_argument("IP must raise to at least 2x the opening bet or jam");
         }
     }
 

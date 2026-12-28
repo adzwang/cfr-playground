@@ -13,6 +13,10 @@ using HandRank = int;
 using Chips = int;
 using IterationCount = int;
 
+// Merge bets and raise-to totals at or above this percentage of the effective stack.
+inline constexpr int ALL_IN_THRESHOLD_PERCENT = 95;
+static_assert(ALL_IN_THRESHOLD_PERCENT > 0 && ALL_IN_THRESHOLD_PERCENT <= 100);
+
 enum class Player { OOP, IP };
 
 // One exact pair of hole cards in a player's range on a fixed board.
@@ -30,13 +34,19 @@ using Range = std::vector<Hand>;
 // Accepts "all" or a list such as "AsAh,JsJh:0.5". Returns weakest first.
 Range parse_range(std::string_view board, std::string_view range);
 
-// Inputs at the start of the river. All amounts are in chips.
+// Standard opening sizes, rounded to whole chips, plus the effective all-in.
+std::vector<Chips> standard_bets(Chips pot, Chips stack);
+
+// Inputs at the start of the river.
 struct Spot {
     std::string board;                  // Five public cards, e.g. "2c4d6h8sTc"
     std::array<std::string, 2> ranges;  // Out of position (OOP), then in position (IP)
     Chips pot;                          // Chips already in the middle
     Chips stack;                        // Effective stack remaining per player
-    std::vector<Chips> bets;            // Allowed opening bet sizes for either player
+    std::vector<Chips> bets;            // Allowed opening bets in chips for either player
+
+    // Multiples of an OOP lead. A click is 2x. Jam is always available with chips behind.
+    std::vector<double> ip_raise_to = {2.0, 2.5, 3.0, 4.0};
 };
 
 // Average strategy at one public decision point. Each private hand here

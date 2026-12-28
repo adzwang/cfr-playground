@@ -116,6 +116,91 @@ void blockers() {
     near(result.oop_ev, ev / total);
 }
 
+void bet_sizes() {
+    const std::vector<Chips> expected = {25, 33, 50, 67, 75, 100, 125, 150, 200, 300, 400};
+
+    check(standard_bets(100, 400) == expected, "Full opening menu");
+    check(standard_bets(12, 10) == std::vector<Chips>{3, 4, 6, 8, 9, 10}, "Short stack");
+    check(standard_bets(100, 25) == std::vector<Chips>{25}, "Only one jam");
+    check(standard_bets(2, 4) == std::vector<Chips>{1, 2, 3, 4}, "Rounding and duplicates");
+    invalid([] { standard_bets(0, 100); });
+
+    Spot spot{board, {"QsQh", "AsAh,JsJh"}, 100, 400, standard_bets(100, 400)};
+    auto result = solve(spot, 1);
+
+    for (Chips bet : expected) {
+        auto action = "bet-" + std::to_string(bet);
+
+        near(frequency(result, "root", "QsQh", action), 1.0 / 12);
+        near(frequency(result, "root/check", "AsAh", action), 1.0 / 12);
+    }
+
+    near(frequency(result, "root/bet-400", "JsJh", "fold"), 0.5);
+    near(frequency(result, "root/bet-300", "JsJh", "raise-to-400"), 1.0 / 3);
+}
+
+void all_in_threshold() {
+    check(standard_bets(95, 100) == std::vector<Chips>{24, 32, 48, 63, 71, 100},
+          "Merge a pot bet at 95 percent");
+    check(standard_bets(95, 101).at(5) == 95, "Keep 95 chips below a fractional cutoff");
+
+    Spot spot{board, {"QsQh", "AsAh,JsJh"}, 100, 100, {25, 94, 95, 99, 100}};
+    spot.ip_raise_to = {3.76, 3.8, 3.96, 4.0};
+
+    auto result = solve(spot, 1);
+
+    for (const auto& strategy : result.strategies) {
+        if (strategy.history == "root" || strategy.history == "root/check") {
+            check(strategy.actions ==
+                      std::vector<std::string>{"check", "bet-25", "bet-94", "bet-100"},
+                  "Merge custom openings for both players");
+        }
+    }
+
+    near(frequency(result, "root/bet-25", "JsJh", "raise-to-94"), 0.25);
+    near(frequency(result, "root/bet-25", "JsJh", "raise-to-100"), 0.25);
+
+    spot.bets = {95};
+    near(frequency(solve(spot, 1), "root", "QsQh", "bet-100"), 0.5);
+}
+
+void ip_raises() {
+    Spot spot{board, {"QsQh", "AsAh,JsJh"}, 100, 400, {33, 50, 100, 300, 400}};
+    auto result = solve(spot, 1);
+
+    auto actions = [&](std::string_view history) {
+        for (const auto& strategy : result.strategies) {
+            if (strategy.history == history) return strategy.actions;
+        }
+
+        throw std::runtime_error("Missing decision");
+    };
+
+    using Actions = std::vector<std::string>;
+
+    check(actions("root/bet-50") == Actions{"fold", "call", "raise-to-100", "raise-to-125",
+                                            "raise-to-150", "raise-to-200", "raise-to-400"},
+          "IP raise totals");
+    check(actions("root/bet-33")[3] == "raise-to-83", "Round half chips up");
+    check(actions("root/bet-100").size() == 6, "Merge 4x with jam");
+    check(actions("root/bet-300") == Actions{"fold", "call", "raise-to-400"}, "Short jam");
+    check(actions("root/bet-400") == Actions{"fold", "call"}, "No raise facing jam");
+    check(actions("root/check/bet-50") == Actions{"fold", "call", "raise-to-400"},
+          "OOP check-raises are all-in");
+    check(actions("root/bet-50/raise-to-125") == Actions{"fold", "call", "raise-to-400"},
+          "OOP can rejam");
+    check(actions("root/bet-50/raise-to-125/raise-to-400") == Actions{"fold", "call"},
+          "IP facing rejam");
+
+    spot.ip_raise_to = {3.5, 3.5};
+    result = solve(spot, 1);
+    check(actions("root/bet-50") == Actions{"fold", "call", "raise-to-175", "raise-to-400"},
+          "Custom raise size");
+
+    spot.ip_raise_to = {1.5};
+    invalid([&] { solve(spot, 1); });
+}
+
 void equilibrium() {
     Spot spot{board, {"QsQh", "AsAh,JsJh"}, 100, 100, {100}};
     auto result = solve(spot, 10000);
@@ -157,5 +242,8 @@ int main() {
     card_encoding();
     cards();
     blockers();
+    bet_sizes();
+    all_in_threshold();
+    ip_raises();
     equilibrium();
 }

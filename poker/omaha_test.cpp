@@ -287,26 +287,7 @@ TEST(OmahaBlockers, TwoSharedCardsRemoveTheOpponentWeightOnce) {
     }
 }
 
-TEST_P(Omaha, BlockersMatchEnumeration) {
-    const auto game = GetParam();
-
-    // Every possible overlap with the first combo, including identical hands.
-    const int k = plo::hole_count(game);
-    auto combo = [k](std::string cards) { return cards.substr(0, 2 * k); };
-    auto a = combo("AsAhKsKhJsJh");
-    auto b = combo("AcAdKcKdJcJd");
-    auto c = combo("QsQh9c7c3c3d");
-
-    Spot spot{board, {a + ":0.6," + c + "," + combo("4s5s8h8c4d5h"), ""}, 100, 100, {100}};
-    spot.game = game;
-
-    for (int shared = 0; shared <= k; shared++) {
-        if (shared) spot.ranges[1] += ',';
-
-        spot.ranges[1] += a.substr(0, 2 * shared) + b.substr(2 * shared) + ":0.7";
-    }
-
-    spot.ranges[1] += "," + combo("6c6d8dTsQdQc") + "," + c;
+void check_blockers_against_enumeration(const Spot& spot) {
     plo::Deals deals(spot);
 
     for (int p : {0, 1}) {
@@ -327,7 +308,7 @@ TEST_P(Omaha, BlockersMatchEnumeration) {
 
         for (size_t i = 0; i < own.size(); i++) {
             SCOPED_TRACE(own[i].name());
-            EXPECT_EQ(own[i].rank, reference_rank(own[i], board)) << "Wrong Omaha rank";
+            EXPECT_EQ(own[i].rank, reference_rank(own[i], spot.board)) << "Wrong Omaha rank";
             double weight = 0;
             double value = 0;
 
@@ -347,6 +328,46 @@ TEST_P(Omaha, BlockersMatchEnumeration) {
 
         EXPECT_NEAR(deals.normalizer, normalizer, 1e-8);
     }
+}
+
+TEST_P(Omaha, BlockersMatchEnumeration) {
+    const auto game = GetParam();
+
+    // Every possible overlap with the first combo, including identical hands.
+    const int k = plo::hole_count(game);
+    auto combo = [k](std::string cards) { return cards.substr(0, 2 * k); };
+    auto a = combo("AsAhKsKhJsJh");
+    auto b = combo("AcAdKcKdJcJd");
+    auto c = combo("QsQh9c7c3c3d");
+
+    Spot spot{board, {a + ":0.6," + c + "," + combo("4s5s8h8c4d5h"), ""}, 100, 100, {100}};
+    spot.game = game;
+
+    for (int shared = 0; shared <= k; shared++) {
+        if (shared) spot.ranges[1] += ',';
+
+        spot.ranges[1] += a.substr(0, 2 * shared) + b.substr(2 * shared) + ":0.7";
+    }
+
+    spot.ranges[1] += "," + combo("6c6d8dTsQdQc") + "," + c;
+    check_blockers_against_enumeration(spot);
+}
+
+TEST_P(Omaha, FullSubsetRowsMatchEnumeration) {
+    // Identical ranges retain all 15, 31 or 63 IDs per hand. This exercises
+    // short rows, full groups of eight and the odd/even remainder loops.
+    const auto game = GetParam();
+    const int k = plo::hole_count(game);
+    std::string range;
+    for (std::string hand : {"AsAhKsKhJsJh", "AcAdKcKdJcJd", "QsQh9c7c3c3d", "4s5s8h8c4d5h",
+                             "6c6d8dTsQdQc", "AsAh9c7c3c3d"}) {
+        if (!range.empty()) range += ',';
+        range += hand.substr(0, 2 * k);
+    }
+
+    Spot spot{board, {range, range}, 100, 100, {100}};
+    spot.game = game;
+    check_blockers_against_enumeration(spot);
 }
 
 TEST(OmahaExecution, ThreadCountPreservesEveryDecision) {

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <span>
 #include <utility>
 
@@ -19,7 +20,7 @@ Chips pot_raise_to(Chips pot, Chips bet, Chips stack);
 struct Hand {
     std::array<std::uint8_t, 6> cards{};  // Card IDs in the first count slots
     int count = 0;
-    HandRank rank = 0;  // Best two hole cards with three board cards
+    HandRank rank = 0;  // Set on complete boards, using two hole cards and three board cards
     double weight = 1;  // Starting reach before river actions
 
     std::uint64_t mask() const;
@@ -43,11 +44,14 @@ struct SuitMapping {
     void restore(Result& result) const;
 };
 
+class Runouts;
+using SuitPermutation = std::array<int, 4>;
+
 class Deals {
 public:
     std::array<Range, 2> hands;
     std::array<std::vector<double>, 2> initial;
-    double normalizer;  // Sum of weight products over disjoint deals
+    double normalizer = 0;  // Sum of weight products over disjoint deals
 
     // One per worker. Card data, blocker indices and suit groups are shared.
     struct Scratch {
@@ -84,9 +88,15 @@ private:
         std::uint64_t mask;
     };
 
+    friend class Runouts;
+
+    // River views change row order and ranks. They all share the immutable
+    // subset ID arrays built for the turn.
+    Deals() = default;
+    bool remove_dead_hands();
     struct Blockers {
         std::vector<Row> rows;
-        std::vector<unsigned> ids;
+        std::shared_ptr<const std::vector<unsigned>> ids;
     };
 
     struct Groups {
@@ -97,10 +107,11 @@ private:
     std::array<Blockers, 2> blockers;
     std::array<Groups, 2> groups;
     size_t slots = 0;
-    bool sparse;
+    bool sparse = false;
+    bool long_rows = false;
 
     void build_blockers();
-    void group_suits(std::string_view board);
+    void group_suits(std::span<const SuitPermutation> symmetries);
     std::span<const double> expand_reach(int player, std::span<const double> reach,
                                          Scratch& scratch) const;
 
@@ -109,7 +120,17 @@ private:
         return blockers[p].rows[reps.empty() ? index : reps[index]];
     }
 
+    template <bool Batched>
+    void fold_dense(int player, std::span<const double> reach, double payoff,
+                    std::span<double> values, Scratch& scratch) const;
+
+    template <bool Batched>
+    void showdown_dense(int player, std::span<const double> reach, double stake,
+                        std::span<double> values, Scratch& scratch) const;
+
+    template <bool Batched = false>
     void add_opponent_hand(int opponent, size_t hand, double weight, Scratch& scratch) const;
+    template <bool Batched = false>
     double compatible_weight(int player, const Row& row, const Scratch& scratch) const;
     bool sparse_terminal(int player, std::span<const double> reach, double payoff,
                          std::span<double> values, bool showdown) const;

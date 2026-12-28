@@ -1,5 +1,6 @@
 #include "omaha.hpp"
 #include "omaha_cards.hpp"
+#include "omaha_symmetry.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -13,13 +14,38 @@ namespace river::plo {
 
 namespace {
 
+constexpr unsigned subset_batch_size = 8;
+
+// Give the compiler a fixed run of independent index loads. Keep the additions
+// in the original order so rounding stays identical across CFR iterations.
+template <bool Batched>
+void for_each_subset(std::span<const unsigned> ids, unsigned begin, unsigned end, auto visit) {
+    if constexpr (!Batched) {
+        for (unsigned i = begin; i < end; i++)
+            visit(ids[i]);
+        return;
+    }
+
+    auto remaining = ids.subspan(begin, end - begin);
+
+    while (remaining.size() >= subset_batch_size) {
+        for (unsigned i = 0; i < subset_batch_size; i++)
+            visit(remaining[i]);
+
+        remaining = remaining.subspan(subset_batch_size);
+    }
+
+    for (auto id : remaining)
+        visit(id);
+}
+
 // Every subset size is bounded both by the smaller range and by the deck.
-// For example, a million PLO6 combos still have at most 1,081 distinct pairs.
+// For example, a turn has at most 1,128 distinct pairs across both ranges.
 size_t slot_bound(int cards, size_t hands) {
     size_t slots = 0;
 
     for (int i = 1; i <= cards; i++) {
-        slots += std::min(hands * combinations(cards, i), combinations(deck_size - 5, i));
+        slots += std::min(hands * combinations(cards, i), combinations(deck_size - 4, i));
     }
 
     return slots;
@@ -59,6 +85,19 @@ Deals::Deals(const Spot& spot, const SolveConfig& config, std::array<Range, 2> r
     if (hands[0].empty() || hands[1].empty()) throw std::invalid_argument("Empty Omaha range");
 
     build_blockers();
+    if (!remove_dead_hands()) throw std::invalid_argument("No compatible Omaha deals");
+
+    Scratch scratch;
+    std::vector<double> compatible_weights(hands[0].size());
+    fold(Player::OOP, initial[1], 1, compatible_weights, scratch);
+    normalizer = expect(compatible_weights, Player::OOP);
+
+    if (!(normalizer > 0)) throw std::invalid_argument("No positive Omaha deal weight");
+
+    if (config.suit_isomorphism) group_suits(stabiliser(spot.board, hands));
+}
+
+bool Deals::remove_dead_hands() {
     Scratch scratch;
 
     // Use integer counts so cancellation cannot leave a phantom legal deal.
@@ -82,19 +121,12 @@ Deals::Deals(const Spot& spot, const SolveConfig& config, std::array<Range, 2> r
             kept++;
         }
 
-        if (!kept) throw std::invalid_argument("No compatible Omaha deals");
+        if (!kept) return false;
 
         hands[p].resize(kept);
         blockers[p].rows.resize(kept);
     }
-
-    std::vector<double> compatible_weights(hands[0].size());
-    fold(Player::OOP, initial[1], 1, compatible_weights, scratch);
-    normalizer = expect(compatible_weights, Player::OOP);
-
-    if (!(normalizer > 0)) throw std::invalid_argument("No positive Omaha deal weight");
-
-    if (config.suit_isomorphism) group_suits(spot.board);
+    return true;
 }
 
 void Deals::build_blockers() {
@@ -112,19 +144,21 @@ void Deals::build_blockers() {
     constexpr unsigned unused = ~0U;
     std::vector<unsigned> remap;
 
+    std::array<std::vector<unsigned>, 2> indices;
     for (int p : {small, 1 - small}) {
         auto& table = blockers[p];
+        auto& ids = indices[p];
         table.rows.reserve(hands[p].size());
 
         if (p == small) {
-            table.ids.reserve(hands[p].size() * ((1U << cards) - 1));
+            ids.reserve(hands[p].size() * ((1U << cards) - 1));
         } else {
             remap.assign(dictionary.size(), unused);
         }
 
         for (const auto& hand : hands[p]) {
             const auto mask = hand.mask();
-            const unsigned begin = table.ids.size();
+            const unsigned begin = ids.size();
             std::array<unsigned, 32> even;
             size_t count = 0;
 
@@ -143,40 +177,49 @@ void Deals::build_blockers() {
                 }
 
                 if (std::popcount(subset) % 2 == 1) {
-                    table.ids.push_back(id);
+                    ids.push_back(id);
                 } else {
                     even[count++] = id;
                 }
             }
 
-            const unsigned split = table.ids.size();
-            table.ids.insert(table.ids.end(), even.begin(), even.begin() + count);
-            table.rows.push_back({begin, split, unsigned(table.ids.size()), hand.rank, mask});
+            const unsigned split = ids.size();
+            ids.insert(ids.end(), even.begin(), even.begin() + count);
+            table.rows.push_back({begin, split, unsigned(ids.size()), hand.rank, mask});
         }
     }
 
     // Compact in place, preserving odd/even order and the arithmetic order.
     auto& table = blockers[small];
+    auto& ids = indices[small];
     unsigned next = 0;
     for (auto& row : table.rows) {
         const auto old = row;
         row.begin = next;
 
         for (unsigned i = old.begin; i < old.even; i++) {
-            const auto slot = remap[table.ids[i]];
-            if (slot != unused) table.ids[next++] = slot;
+            const auto slot = remap[ids[i]];
+            if (slot != unused) ids[next++] = slot;
         }
 
         row.even = next;
 
         for (unsigned i = old.even; i < old.end; i++) {
-            const auto slot = remap[table.ids[i]];
-            if (slot != unused) table.ids[next++] = slot;
+            const auto slot = remap[ids[i]];
+            if (slot != unused) ids[next++] = slot;
         }
 
         row.end = next;
     }
-    table.ids.resize(next);
+    ids.resize(next);
+
+    for (int p : {0, 1})
+        blockers[p].ids = std::make_shared<const std::vector<unsigned>>(std::move(indices[p]));
+
+    // Queries have two runs (odd and even). On short rows the batch checks
+    // cost more than they save. Choose once for the whole terminal sweep.
+    const auto entries = blockers[0].ids->size() + blockers[1].ids->size();
+    long_rows = entries >= 2 * subset_batch_size * (hands[0].size() + hands[1].size());
 }
 
 void Deals::Scratch::reset(size_t slots) {
@@ -189,7 +232,9 @@ void Deals::Scratch::reset(size_t slots) {
 // AsKsQhJh adds its weight to As, Ks and AsKs (among others). compatible_weight()
 // uses those three entries to remove a combo sharing As and Ks exactly once.
 // Setup passes 1 to count legal deals. At a leaf the weight is opponent reach.
-void Deals::add_opponent_hand(int opponent, size_t hand, double weight, Scratch& scratch) const {
+template <bool Batched>
+[[gnu::always_inline]] inline void Deals::add_opponent_hand(int opponent, size_t hand,
+                                                            double weight, Scratch& scratch) const {
     if (weight == 0) return;
 
     const auto& table = blockers[opponent];
@@ -197,26 +242,24 @@ void Deals::add_opponent_hand(int opponent, size_t hand, double weight, Scratch&
 
     scratch.total_weight += weight;
 
-    for (unsigned i = row.begin; i < row.end; i++) {
-        const auto subset = table.ids[i];
-        scratch.weight_by_subset[subset] += weight;
-    }
+    for_each_subset<Batched>(*table.ids, row.begin, row.end,
+                             [&](unsigned subset) { scratch.weight_by_subset[subset] += weight; });
 }
 
-double Deals::compatible_weight(int player, const Row& row, const Scratch& scratch) const {
+template <bool Batched>
+[[gnu::always_inline]] inline double Deals::compatible_weight(int player, const Row& row,
+                                                              const Scratch& scratch) const {
     if (scratch.total_weight == 0) return 0;
 
-    const auto& ids = blockers[player].ids;
+    const auto& ids = *blockers[player].ids;
     double result = scratch.total_weight;
 
     // With k shared cards the contribution is (1 - 1)^k, zero for every k > 0.
-    for (unsigned i = row.begin; i < row.even; i++) {
-        result -= scratch.weight_by_subset[ids[i]];
-    }
+    for_each_subset<Batched>(ids, row.begin, row.even,
+                             [&](unsigned subset) { result -= scratch.weight_by_subset[subset]; });
 
-    for (unsigned i = row.even; i < row.end; i++) {
-        result += scratch.weight_by_subset[ids[i]];
-    }
+    for_each_subset<Batched>(ids, row.even, row.end,
+                             [&](unsigned subset) { result += scratch.weight_by_subset[subset]; });
 
     return std::max(0.0, result);
 }
@@ -283,14 +326,23 @@ void Deals::fold(Player player, std::span<const double> reach, double payoff,
     reach = expand_reach(1 - p, reach, scratch);
     if (sparse && sparse_terminal(p, reach, payoff, values, false)) return;
 
+    if (long_rows)
+        fold_dense<true>(p, reach, payoff, values, scratch);
+    else
+        fold_dense<false>(p, reach, payoff, values, scratch);
+}
+
+template <bool Batched>
+void Deals::fold_dense(int p, std::span<const double> reach, double payoff,
+                       std::span<double> values, Scratch& scratch) const {
     scratch.reset(slots);
 
     for (size_t j = 0; j < reach.size(); j++) {
-        add_opponent_hand(1 - p, j, reach[j], scratch);
+        add_opponent_hand<Batched>(1 - p, j, reach[j], scratch);
     }
 
     for (size_t i = 0; i < values.size(); i++) {
-        values[i] = payoff * compatible_weight(p, own_row(p, i), scratch);
+        values[i] = payoff * compatible_weight<Batched>(p, own_row(p, i), scratch);
     }
 }
 
@@ -300,6 +352,15 @@ void Deals::showdown(Player player, std::span<const double> reach, double stake,
     reach = expand_reach(1 - p, reach, scratch);
     if (sparse && sparse_terminal(p, reach, stake, values, true)) return;
 
+    if (long_rows)
+        showdown_dense<true>(p, reach, stake, values, scratch);
+    else
+        showdown_dense<false>(p, reach, stake, values, scratch);
+}
+
+template <bool Batched>
+void Deals::showdown_dense(int p, std::span<const double> reach, double stake,
+                           std::span<double> values, Scratch& scratch) const {
     const auto& opponents = blockers[1 - p].rows;
 
     // Strict comparisons keep ties out of both sweeps.
@@ -310,11 +371,11 @@ void Deals::showdown(Player player, std::span<const double> reach, double stake,
         const auto& own = own_row(p, i);
 
         while (j < opponents.size() && opponents[j].rank < own.rank) {
-            add_opponent_hand(1 - p, j, reach[j], scratch);
+            add_opponent_hand<Batched>(1 - p, j, reach[j], scratch);
             j++;
         }
 
-        values[i] = stake * compatible_weight(p, own, scratch);
+        values[i] = stake * compatible_weight<Batched>(p, own, scratch);
     }
 
     scratch.reset(slots);
@@ -325,10 +386,10 @@ void Deals::showdown(Player player, std::span<const double> reach, double stake,
 
         while (j > 0 && opponents[j - 1].rank > own.rank) {
             j--;
-            add_opponent_hand(1 - p, j, reach[j], scratch);
+            add_opponent_hand<Batched>(1 - p, j, reach[j], scratch);
         }
 
-        values[i] -= stake * compatible_weight(p, own, scratch);
+        values[i] -= stake * compatible_weight<Batched>(p, own, scratch);
     }
 }
 

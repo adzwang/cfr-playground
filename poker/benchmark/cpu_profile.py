@@ -86,6 +86,8 @@ def main(cases=None, arguments=None):
     reports = [src / "solver.cpp"]
     if cases:
         reports.extend(src / name for name in ("omaha.cpp", "omaha_range.cpp", "omaha_symmetry.cpp"))
+        if (src / "omaha_turn.cpp").exists():
+            reports.append(src / "omaha_turn.cpp")
 
     build = [compiler, "-I", src.parent, "-std=c++23", "-O3", "-g", "-pg", "-no-pie", *files, "-o", binary]
     run = [binary, "2c4d6h8sTc", "all", "all", "100", "400", "standard",

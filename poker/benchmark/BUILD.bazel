@@ -8,3 +8,10 @@ cc_binary(
     visibility = ["//poker:__pkg__"],
     deps = ["//poker:solver"],
 )
+
+cc_binary(
+    name = "omaha_blockers",
+    srcs = ["omaha_blockers.cpp"],
+    copts = COPTS,
+    deps = ["//poker:solver"],
+)

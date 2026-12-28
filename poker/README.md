@@ -1,7 +1,9 @@
-# Heads-up poker river solver
+# Heads-up poker solver
 
 Solves NLH by default. Pass `--game=plo4`, `plo5` or `plo6` for Omaha and see
-[the Omaha guide](omaha.md) for its ranges and betting rules.
+[the Omaha guide](omaha.md) for its ranges and betting rules. A four-card Omaha
+board selects the [two-street turn solver](turn.md). Five cards select a
+river solve for NLH or Omaha.
 
 Run these from the repository root. Bazel builds the executable before running it.
 
@@ -216,7 +218,7 @@ every pair. This bound applies to one showdown evaluation.
   bet 100. With actions fold and call, `probabilities[1][0]` is the first
   hand's call frequency.
 * `holdem.cpp` ranks each combo once by checking all 21 five-card subsets.
-* `solver.cpp` builds the tree and alternates regret-matching+ updates.
+* `betting_tree.cpp` builds the action tree. `solver.cpp` traverses it and alternates updates.
   Each traversal handles a vector of hands. At showdown, two passes over
   sorted hands count weaker and stronger opponent hands, subtracting blocked
   cards. Ties have zero value relative to half the starting pot.

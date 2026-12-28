@@ -1,4 +1,4 @@
-#include "omaha.hpp"
+#include "omaha_symmetry.hpp"
 #include "omaha_cards.hpp"
 
 #include <algorithm>
@@ -7,12 +7,8 @@
 #include <utility>
 
 namespace river::plo {
-namespace {
 
-using Permutation = std::array<int, 4>;
-using Index = std::unordered_map<std::uint64_t, unsigned>;
-
-std::uint64_t permute(std::uint64_t mask, const Permutation& suits) {
+std::uint64_t permute(std::uint64_t mask, const SuitPermutation& suits) {
     std::uint64_t result = 0;
 
     while (mask) {
@@ -24,7 +20,10 @@ std::uint64_t permute(std::uint64_t mask, const Permutation& suits) {
     return result;
 }
 
-bool preserves(const Range& range, const Index& index, const Permutation& suits) {
+namespace {
+using Index = std::unordered_map<std::uint64_t, unsigned>;
+
+bool preserves(const Range& range, const Index& index, const SuitPermutation& suits) {
     for (const auto& hand : range) {
         const auto other = index.find(permute(hand.mask(), suits));
 
@@ -36,10 +35,10 @@ bool preserves(const Range& range, const Index& index, const Permutation& suits)
 
 // Two suit permutations can give the same board but different ranges.
 // Break ties by the weighted OOP combos first, then the weighted IP combos.
-Permutation canonical_suits(std::uint64_t board, const std::array<Range, 2>& ranges) {
-    Permutation suits{0, 1, 2, 3};
+SuitPermutation canonical_suits(std::uint64_t board, const std::array<Range, 2>& ranges) {
+    SuitPermutation suits{0, 1, 2, 3};
     std::uint64_t best = board;
-    std::vector<Permutation> candidates;
+    std::vector<SuitPermutation> candidates;
 
     do {
         const auto mask = permute(board, suits);
@@ -56,7 +55,7 @@ Permutation canonical_suits(std::uint64_t board, const std::array<Range, 2>& ran
         using WeightedRange = std::vector<std::pair<std::uint64_t, double>>;
         WeightedRange lowest, current;
         current.reserve(range.size());
-        std::vector<Permutation> tied;
+        std::vector<SuitPermutation> tied;
 
         for (const auto& candidate : candidates) {
             current.clear();
@@ -151,38 +150,43 @@ void SuitMapping::restore(Result& result) const {
     }
 }
 
-void Deals::group_suits(std::string_view board) {
+std::vector<SuitPermutation> stabiliser(std::string_view board, const std::array<Range, 2>& hands) {
     // A permutation must preserve the fixed board AND both weighted ranges.
     // A board with no symmetry needs no extra indexing.
     const auto mask = Board(board).used;
-    Permutation suits{0, 1, 2, 3};
-    std::vector<Permutation> symmetries;
+    SuitPermutation suits{0, 1, 2, 3};
+    std::vector<SuitPermutation> symmetries;
 
     while (std::ranges::next_permutation(suits).found) {
         if (permute(mask, suits) == mask) symmetries.push_back(suits);
     }
 
-    if (symmetries.empty()) return;
+    for (const auto& range : hands) {
+        if (symmetries.empty()) break;
 
-    std::array<Index, 2> index;
-
-    for (int p : {0, 1}) {
-        index[p].reserve(hands[p].size());
-
-        for (unsigned i = 0; i < hands[p].size(); i++) {
-            index[p].emplace(hands[p][i].mask(), i);
-        }
+        Index index;
+        index.reserve(range.size());
+        for (unsigned i = 0; i < range.size(); i++)
+            index.emplace(range[i].mask(), i);
 
         std::erase_if(symmetries, [&](const auto& permutation) {
-            return !preserves(hands[p], index[p], permutation);
+            return !preserves(range, index, permutation);
         });
-
-        if (symmetries.empty()) return;
     }
+    return symmetries;
+}
+
+void Deals::group_suits(std::span<const SuitPermutation> symmetries) {
+    if (symmetries.empty()) return;
 
     for (int p : {0, 1}) {
         auto& [reps, group_of] = groups[p];
         const unsigned unseen = hands[p].size();
+        Index index;
+        index.reserve(unseen);
+        for (unsigned i = 0; i < unseen; i++)
+            index.emplace(hands[p][i].mask(), i);
+
         group_of.assign(unseen, unseen);
 
         // Take the first member in strength order, keeping the sorted sweeps valid.
@@ -194,7 +198,7 @@ void Deals::group_suits(std::string_view board) {
 
             for (const auto& permutation : symmetries) {
                 const auto other = permute(hands[p][i].mask(), permutation);
-                group_of[index[p].at(other)] = group;
+                group_of[index.at(other)] = group;
             }
 
             reps.push_back(i);

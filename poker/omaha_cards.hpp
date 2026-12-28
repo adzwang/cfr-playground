@@ -23,7 +23,8 @@ public:
     HandRank evaluate(const Hand& hand);
 
 private:
-    std::array<CardId, 5> cards;
+    int count;
+    std::array<CardId, 5> cards{};
     HandRank pairs[deck_size][deck_size]{};
 
     HandRank evaluate_pair(CardId a, CardId b) const;

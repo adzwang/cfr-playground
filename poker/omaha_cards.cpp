@@ -40,14 +40,16 @@ std::string Hand::name() const {
 }
 
 Board::Board(std::string_view board) {
-    if (board.size() != 10) throw std::invalid_argument("Expected five board cards");
+    if (board.size() != 8 && board.size() != 10)
+        throw std::invalid_argument("Expected four or five board cards");
+    count = board.size() / 2;
 
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < count; i++) {
         cards[i] = parse_card(board.substr(2 * i, 2));
         used |= 1ULL << cards[i];
     }
 
-    if (std::popcount(used) != 5) throw std::invalid_argument("Duplicate board card");
+    if (std::popcount(used) != count) throw std::invalid_argument("Duplicate board card");
 }
 
 HandRank Board::evaluate(const Hand& hand) {
@@ -69,11 +71,11 @@ HandRank Board::evaluate(const Hand& hand) {
     return best;
 }
 
-// Exactly two hole cards and one of ten board triples.
+// Exactly two hole cards and one of the board triples.
 HandRank Board::evaluate_pair(CardId a, CardId b) const {
     HandRank best = 0;
 
-    for (int i = 2; i < 5; i++) {
+    for (int i = 2; i < count; i++) {
         for (int j = 1; j < i; j++) {
             for (int k = 0; k < j; k++) {
                 best = std::max(best, evaluate_five({a, b, cards[i], cards[j], cards[k]}));

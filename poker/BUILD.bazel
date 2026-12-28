@@ -10,12 +10,17 @@ cc_library(
 cc_library(
     name = "solver",
     srcs = [
+        "betting_tree.cpp",
+        "betting_tree.hpp",
         "holdem.cpp",
         "omaha.cpp",
         "omaha_cards.cpp",
         "omaha_cards.hpp",
         "omaha_range.cpp",
         "omaha_symmetry.cpp",
+        "omaha_symmetry.hpp",
+        "omaha_turn.cpp",
+        "omaha_turn.hpp",
         "root_workers.hpp",
         "solver.cpp",
     ],
@@ -34,6 +39,11 @@ cc_binary(
     srcs = ["main.cpp"],
     copts = COPTS,
     deps = [":solver"],
+)
+
+alias(
+    name = "turn",
+    actual = ":river",
 )
 
 alias(
@@ -86,5 +96,31 @@ sh_test(
     data = [
         "verification/verify.py",
         ":river",
+    ],
+)
+
+sh_test(
+    name = "turn_verify",
+    size = "small",
+    srcs = ["verification/verify.sh"],
+    args = [
+        "$(location verification/verify_turn.py)",
+        "$(location :river)",
+    ],
+    data = [
+        "verification/verify.py",
+        "verification/verify_turn.py",
+        ":river",
+    ],
+)
+
+cc_test(
+    name = "turn_test",
+    size = "small",
+    srcs = ["turn_test.cpp"],
+    copts = COPTS,
+    deps = [
+        ":solver",
+        "@googletest//:gtest_main",
     ],
 )

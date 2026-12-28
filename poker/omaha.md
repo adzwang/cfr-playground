@@ -1,4 +1,7 @@
-# Heads-up PLO4, PLO5 and PLO6 river solver
+# Heads-up PLO4, PLO5 and PLO6
+
+For four-card boards, see [solving from the turn](turn.md). The same range
+syntax works on either street. The examples below start on the river.
 
 Run these from the repository root. The built-in example gives OOP queens
 against equally weighted aces and jacks on `2c2d6h8sTc`. Each game has the
@@ -168,7 +171,8 @@ makes the pot P + 2B. A pot-sized raise brings your total contribution to
   Neither function divides by the remaining weight. If an opponent combo
   with reach 0.25 shares both As and Ks with us, it contributes
   0.25 − 0.25 − 0.25 + 0.25 = 0 to our compatible weight.
-* [solver.cpp](solver.cpp) shares the betting tree, SIMD policy
+* [betting_tree.cpp](betting_tree.cpp) builds the betting tree.
+  [solver.cpp](solver.cpp) shares SIMD policy
   normalisation, CFR updates and best-response traversal with NLH.
   In C++, set `Spot::game` and pass the same game to `standard_bets`.
 

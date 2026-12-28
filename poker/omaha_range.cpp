@@ -467,7 +467,7 @@ size_t expand(Game game, Board& board, std::string_view text, Range* output, siz
     hand.count = hole_count(game);
 
     const bool all = text == "all";
-    if (all && !output) return combinations(deck_size - 5, hand.count);
+    if (all && !output) return combinations(deck_size - std::popcount(board.used), hand.count);
 
     Selection selection(hand.count, board.used, text);
 
@@ -485,7 +485,7 @@ size_t expand(Game game, Board& board, std::string_view text, Range* output, siz
     }
 
     if (all) {
-        const auto total = combinations(deck_size - 5, hand.count);
+        const auto total = combinations(deck_size - std::popcount(board.used), hand.count);
         if (total > limit) throw std::invalid_argument("Omaha range exceeds memory budget");
         output->reserve(total);
     }
@@ -543,6 +543,9 @@ Range parse_range(Game game, std::string_view board_text, std::string_view range
 
     if (result.empty())
         throw std::invalid_argument("No Omaha combos match this range on the board");
+
+    // A turn has a different ordering on each runout. Rank only complete boards.
+    if (board_text.size() == 8) return result;
 
     for (auto& hand : result)
         hand.rank = board.evaluate(hand);

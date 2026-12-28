@@ -138,7 +138,9 @@ int main(int argc, char** argv) try {
                    "IP raises: click,2.5x,3x,4x,max (legal maximum always included).\n"
                    "--threads=1 --stats --full-precision  Omaha: --isomorphism --sparse\n"
                    "--target=0.001 (fraction of pot) --interval=100 --progress --summary\n"
-                   "--algorithm=cfr+|cfr|dcfr --delay=0 --linear\n";
+                   "--algorithm=cfr+|cfr|dcfr --delay=0 --linear\n"
+                   "Four board cards select Omaha turn. --river-bets=pot|standard|25,50,100\n"
+                   "River bets are percentages of the new pot. --sample-rivers --seed=1\n";
             return 0;
         }
 
@@ -150,6 +152,19 @@ int main(int argc, char** argv) try {
             spot.game = Game::PLO6;
         } else if (arg == "--game=nlh") {
             spot.game = Game::NLH;
+        } else if (arg == "--sample-rivers") {
+            config.sample_rivers = true;
+        } else if (arg.starts_with("--seed=")) {
+            config.seed = number<std::uint32_t>(arg.substr(7));
+        } else if (arg.starts_with("--river-bets=")) {
+            const auto menu = arg.substr(13);
+            spot.river_bet_percent.clear();
+            if (menu == "pot")
+                spot.river_bet_percent = {100};
+            else if (menu != "standard") {
+                for (auto percent : split_list(menu))
+                    spot.river_bet_percent.push_back(number(percent));
+            }
         } else if (arg.starts_with("--memory-mib=")) {
             config.omaha_memory_mib = number<size_t>(arg.substr(13));
         } else if (arg.starts_with("--threads=")) {
@@ -259,6 +274,12 @@ int main(int argc, char** argv) try {
                   << info.hands[1] << " representatives=" << info.policy_rows[0] << ","
                   << info.policy_rows[1] << " slots=" << info.blocker_slots
                   << " iteration_seconds=" << info.iteration_seconds;
+        if (info.legal_rivers) {
+            std::cerr << " rivers=" << info.legal_rivers
+                      << " river_representatives=" << info.river_representatives
+                      << " training_bytes=" << info.training_cells * 3 * sizeof(double)
+                      << " chance=" << (config.sample_rivers ? "sampled" : "exact");
+        }
         if (!info.canonical_board.empty()) std::cerr << " canonical_board=" << info.canonical_board;
         std::cerr << '\n';
     }

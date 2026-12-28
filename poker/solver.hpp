@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <span>
@@ -20,6 +21,7 @@ using IterationCount = int;
 inline constexpr int ALL_IN_THRESHOLD_PERCENT = 95;
 static_assert(ALL_IN_THRESHOLD_PERCENT > 0 && ALL_IN_THRESHOLD_PERCENT <= 100);
 
+enum class Street { Turn, River };
 enum class Player { OOP, IP };
 enum class Game { NLH, PLO4, PLO5, PLO6 };
 
@@ -44,9 +46,9 @@ Range parse_range(std::string_view board, std::string_view range);
 // Standard opening sizes, rounded to whole chips, up to the legal maximum.
 std::vector<Chips> standard_bets(Chips pot, Chips stack, Game game = Game::NLH);
 
-// Inputs at the start of the river.
+// Inputs at the start of a betting round. Four public cards select an Omaha turn.
 struct Spot {
-    std::string board;                  // Five public cards, e.g. "2c4d6h8sTc"
+    std::string board;                  // E.g. "2c4d6h8s" or "2c4d6h8sTc"
     std::array<std::string, 2> ranges;  // Out of position (OOP), then in position (IP)
     Chips pot;                          // Chips already in the middle
     Chips stack;                        // Effective stack remaining per player
@@ -55,6 +57,14 @@ struct Spot {
     // Multiples of an OOP lead. A click is 2x. The maximum legal raise is always offered.
     std::vector<double> ip_raise_to = {2.0, 2.5, 3.0, 4.0};
     Game game = Game::NLH;
+
+    // Following a turn, size openings against the new river pot. Empty selects
+    // the standard menu. The first street still uses absolute chip amounts.
+    std::vector<int> river_bet_percent = {100};
+
+    Street street() const {
+        return game != Game::NLH && board.size() == 8 ? Street::Turn : Street::River;
+    }
 };
 
 // Average strategy at one public decision point. Each private hand here
@@ -62,10 +72,10 @@ struct Spot {
 // If actions = {"fold", "call"} and hands[0] = "QsQh", probabilities[1][0]
 // is the chance of calling with QsQh. For each hand the actions sum to 1.
 struct Strategy {
-    std::string history;               // River actions so far, e.g. "root/check/bet-100"
-    Player player;                     // Player to act
-    std::vector<std::string> actions;  // Legal choices at this history
-    std::vector<std::string> hands;    // Acting player's combo names
+    std::string history;                             // E.g. "root/check/check/river-Tc/bet-100"
+    Player player;                                   // Player to act
+    std::vector<std::string> actions;                // Legal choices at this history
+    std::vector<std::string> hands;                  // Acting player's combo names
     std::vector<std::vector<double>> probabilities;  // [action index][hand index]
 };
 
@@ -90,6 +100,8 @@ struct SolveConfig {
     bool suit_isomorphism = false;  // PLO only, canonicalise suits and group equivalent hands
     bool sparse_reach = false;      // PLO terminal shortcut for very few live opponent hands
     size_t omaha_memory_mib = 2048;  // Budget for the estimated dense solve size
+    bool sample_rivers = false;      // One public river orbit per training iteration
+    std::uint32_t seed = 1;
 };
 
 struct SolveStats {
@@ -98,8 +110,11 @@ struct SolveStats {
     std::array<size_t, 2> policy_rows{};  // Private hands after any suit grouping
     size_t blocker_slots = 0;
     double iteration_seconds = 0;  // Training loop including best-response checkpoints
-    std::string canonical_board;   // Set when PLO suit isomorphism is enabled
-    bool reused = false;           // An earlier spot in this batch supplied the solution
+    std::string canonical_board;   // Canonical board for river-only Omaha solves
+    size_t legal_rivers = 0;       // River cards possible for at least one deal
+    size_t river_representatives = 0;
+    size_t training_cells = 0;  // Number of doubles per persistent training array
+    bool reused = false;        // An earlier spot in this batch supplied the solution
 };
 
 struct Result {
@@ -111,11 +126,11 @@ struct Result {
     SolveStats stats;
 };
 
-// One iteration updates OOP, then IP, across all compatible deals.
+// One iteration updates OOP, then IP, using the same chance selection.
 Result solve(const Spot& spot, const SolveConfig& config);
 Result solve(const Spot& spot, IterationCount iterations);
 
-// In input order. With suit isomorphism enabled, equivalent Omaha spots
+// In input order. With suit isomorphism enabled, equivalent Omaha river spots
 // share one training run within this call. Progress reports training only.
 std::vector<Result> solve_batch(std::span<const Spot> spots, const SolveConfig& config);
 }  // namespace river

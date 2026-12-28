@@ -1,5 +1,7 @@
 #include "solver.hpp"
+#include "betting_tree.hpp"
 #include "omaha.hpp"
+#include "omaha_turn.hpp"
 #include "root_workers.hpp"
 #include "showdown.hpp"
 
@@ -12,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <random>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -21,11 +24,7 @@ namespace river {
 namespace {
 
 using enum Player;
-
-// Round the cutoff up so a whole-chip wager below the threshold stays separate.
-constexpr Chips all_in_cutoff(Chips stack) {
-    return (1LL * stack * ALL_IN_THRESHOLD_PERCENT + 99) / 100;
-}
+using betting::Node;
 
 constexpr auto index_of(Player p) {
     return std::to_underlying(p);
@@ -364,129 +363,48 @@ void normalise(std::span<const double> weights, const Values& totals, double uni
     }
 }
 
-struct Node {
-    enum class Kind { Decision, Showdown, Fold };
-
-    Kind kind;
-    Player player;      // Only used at decisions
-    double payoff = 0;  // showdown stake or signed OOP fold payoff
-
-    std::vector<std::string> actions;
-    std::vector<Node> children;
-
-    size_t offset = 0;
-    bool strategy_dirty = true;
-
-    explicit Node(Player p) : kind(Kind::Decision), player(p) {}
-    Node(Kind terminal, double amount) : kind(terminal), player{}, payoff(amount) {}
-
-    void add(std::string action, Node child) {
-        actions.push_back(std::move(action));
-        children.push_back(std::move(child));
-    }
-
-    // Assign disjoint slices in traversal order before starting the workers.
-    size_t layout(const Reach& initial, size_t next = 0) {
-        if (kind != Kind::Decision) return next;
-
-        offset = next;
-        next += actions.size() * initial[index_of(player)].size();
-
-        for (auto& child : children) {
-            next = child.layout(initial, next);
-        }
-
+// Assign disjoint slices in traversal order before starting the workers.
+size_t layout(Node& node, const Reach& initial, const plo::Runouts* runouts, size_t next = 0) {
+    if (node.kind == Node::Kind::Chance) {
+        // Until layout, a chance node has just one betting template.
+        // Each legal representative needs independent CFR state.
+        node.children.resize(runouts->rivers.size(), node.children.front());
+        for (size_t r = 0; r < node.children.size(); r++)
+            next = layout(node.children[r], runouts->rivers[r].deals.initial, nullptr, next);
         return next;
     }
+    if (node.kind != Node::Kind::Decision) return next;
 
-    void policy(std::span<const double> weights, auto& strategy, Values& totals) const {
-        const auto hands = totals.size();
-        const double uniform = 1.0 / actions.size();
+    node.offset = next;
+    next += node.actions.size() * initial[index_of(node.player)].size();
 
-        std::ranges::fill(totals, 0.0);
-
-        for (size_t action = 0; action < actions.size(); action++) {
-            const auto row = weights.subspan(offset + action * hands, hands);
-
-            for (size_t hand = 0; hand < hands; hand++) {
-                totals[hand] += std::max(0.0, row[hand]);
-            }
-        }
-
-        for (size_t action = 0; action < actions.size(); action++) {
-            const auto row = weights.subspan(offset + action * hands, hands);
-            normalise(row, totals, uniform, strategy[action]);
-        }
-    }
-};
-
-struct BettingTree {
-    const Spot& spot;
-    double half;
-
-    explicit BettingTree(const Spot& s) : spot(s), half(s.pot / 2.0) {}
-
-    // IP can raise a lead by multiple sizes. Other raises use the legal maximum.
-    std::set<Chips> raise_targets(Player player, Chips committed, Chips bet) const {
-        if (bet == spot.stack) return {};
-
-        const Chips maximum =
-            spot.game == Game::NLH ? spot.stack : plo::pot_raise_to(spot.pot, bet, spot.stack);
-        std::set<Chips> targets{maximum};
-
-        if (player == IP && committed == 0) {
-            for (double multiple : spot.ip_raise_to) {
-                const double target = std::round(bet * multiple);
-
-                if (target < maximum &&
-                    (maximum < spot.stack || target < all_in_cutoff(spot.stack))) {
-                    targets.insert(static_cast<Chips>(target));
-                }
-            }
-        }
-
-        return targets;
+    for (auto& child : node.children) {
+        next = layout(child, initial, runouts, next);
     }
 
-    Node facing(Player player, Chips committed, Chips bet) const {
-        Node node(player);
+    return next;
+}
 
-        node.add("fold", Node(Node::Kind::Fold, (player == OOP ? -1 : 1) * (half + committed)));
-        node.add("call", Node(Node::Kind::Showdown, half + bet));
+void compute_policy(const Node& node, std::span<const double> weights, auto& strategy,
+                    Values& totals) {
+    const auto hands = totals.size();
+    const double uniform = 1.0 / node.actions.size();
 
-        for (Chips target : raise_targets(player, committed, bet)) {
-            node.add("raise-to-" + std::to_string(target), facing(opponent(player), bet, target));
+    std::ranges::fill(totals, 0.0);
+
+    for (size_t action = 0; action < node.actions.size(); action++) {
+        const auto row = weights.subspan(node.offset + action * hands, hands);
+
+        for (size_t hand = 0; hand < hands; hand++) {
+            totals[hand] += std::max(0.0, row[hand]);
         }
-
-        return node;
     }
 
-    Node open(Player player) const {
-        Node node(player);
-
-        if (player == OOP) {
-            node.add("check", open(IP));
-        } else {
-            node.add("check", Node(Node::Kind::Showdown, half));
-        }
-
-        const bool can_jam = spot.game == Game::NLH || spot.stack <= spot.pot;
-        bool jam_added = false;
-
-        for (Chips bet : spot.bets) {
-            if (can_jam && bet >= all_in_cutoff(spot.stack)) {
-                if (jam_added) continue;
-
-                bet = spot.stack;
-                jam_added = true;
-            }
-
-            node.add("bet-" + std::to_string(bet), facing(opponent(player), 0, bet));
-        }
-
-        return node;
+    for (size_t action = 0; action < node.actions.size(); action++) {
+        const auto row = weights.subspan(node.offset + action * hands, hands);
+        normalise(row, totals, uniform, strategy[action]);
     }
-};
+}
 
 // Keep the selected hands from the memory check. Only "all" has a closed-form
 // count, so defer allocating it until the whole tree fits the budget.
@@ -521,31 +439,43 @@ std::array<plo::Range, 2> prepare_ranges(const Spot& spot, const SolveConfig& co
             (oop + ip) * (sizeof(std::pair<std::uint64_t, std::string>) + sizeof(std::uint64_t));
     }
 
+    if (spot.street() == Street::Turn) {
+        // Per-board ranks, blocker rows, reach projections and output mappings.
+        // The much larger subset ID lists are shared by all river boards.
+        bytes += plo::Runouts::estimate_bytes(oop + ip, threads);
+    }
+
     std::vector<size_t> scratch;
 
-    auto account = [&](auto& self, const Node& node, size_t depth) -> void {
+    auto account = [&](auto& self, const Node& node, size_t depth, size_t copies) -> void {
+        if (node.kind == Node::Kind::Chance) {
+            self(self, node.children.front(), depth + 1, plo::Runouts::max_rivers);
+            return;
+        }
         if (node.kind != Node::Kind::Decision) return;
 
         const size_t hands = node.player == OOP ? oop : ip;
         const size_t actions = node.actions.size();
 
-        bytes += hands * actions * 3 * sizeof(double);
+        bytes += copies * (hands * actions * 3 * sizeof(double) + actions * sizeof(Node));
 
         if (config.collect_strategies) {
-            bytes += hands * (actions * sizeof(double) + sizeof(std::string));
+            bytes += copies *
+                     (hands * (actions * sizeof(double) + sizeof(std::string)) + sizeof(Strategy));
         }
 
-        if (scratch.size() <= depth) scratch.push_back(0);
+        // A chance node consumes a depth without a decision workspace.
+        if (scratch.size() <= depth) scratch.resize(depth + 1);
 
         const size_t workspace = (2 + 2 * actions) * std::max(oop, ip) * sizeof(double);
         scratch[depth] = std::max(scratch[depth], workspace);
 
         for (const auto& child : node.children) {
-            self(self, child, depth + 1);
+            self(self, child, depth + 1, copies);
         }
     };
 
-    account(account, root, 0);
+    account(account, root, 0, 1);
     bytes += scratch.front();
     bytes += threads * std::accumulate(scratch.begin() + 1, scratch.end(), size_t{0});
     if (threads > 1) bytes += threads * oop * sizeof(double);
@@ -573,35 +503,73 @@ struct Tree {
     struct alignas(64) Worker {
         std::deque<Workspace> workspaces;
         Values root_reach;
+        plo::Runouts::Workspace river;
         typename GameDeals::Scratch scratch;
     };
 
     GameDeals deals;
+    std::unique_ptr<plo::Runouts> runouts;
+    std::optional<size_t> sample;
+    std::optional<Update> sampled_update;
     TrainingStorage storage;
     Values root_util;
     std::vector<Worker> workers;
     RootWorkers pool;
 
-    Tree(Node& root, GameDeals&& game_deals, size_t threads)
+    Tree(Node& root, GameDeals&& game_deals, size_t threads, std::unique_ptr<plo::Runouts> rivers)
         : deals(std::move(game_deals)),
-          storage(root.layout(deals.initial)),
+          runouts(std::move(rivers)),
+          storage(layout(root, deals.initial, runouts.get())),
           workers(threads),
           pool(threads) {}
 
     enum class Mode { Train, Average, BestResponse };
 
+    void walk_chance(Node& node, Player player, const Values& own_reach,
+                     const Values& opponent_reach, Mode mode, const Update* update, size_t depth,
+                     Values& values, Worker& worker) {
+        const auto p = index_of(player);
+        auto& work = worker.river;
+        std::ranges::fill(values, 0.0);
+
+        const bool sampled = mode == Mode::Train && sample.has_value();
+        const size_t first = sampled ? *sample : 0;
+        const size_t end = sampled ? first + 1 : runouts->rivers.size();
+
+        for (size_t r = first; r < end; r++) {
+            const auto& river = runouts->rivers[r];
+            runouts->gather(river, p, own_reach, work);
+            runouts->gather(river, 1 - p, opponent_reach, work);
+            work.values.resize(work.reach[p].size());
+
+            walk(node.children[r], player, work.reach[p], work.reach[1 - p], mode,
+                 sampled ? &*sampled_update : update, depth + 1, work.values, worker, river.deals);
+
+            runouts->scatter(river, p, work.values, values, sampled);
+        }
+    }
+
     // Writes one counterfactual value per hand of player. Opponent reach is
     // already included at the leaves, so opponent branches simply add.
     void walk(Node& node, Player player, const Values& own_reach, const Values& opponent_reach,
-              Mode mode, const Update* update, size_t depth, Values& node_util, Worker& worker) {
+              Mode mode, const Update* update, size_t depth, Values& node_util, Worker& worker,
+              const GameDeals& street) {
+        if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
+            if (node.kind == Node::Kind::Chance) {
+                walk_chance(node, player, own_reach, opponent_reach, mode, update, depth, node_util,
+                            worker);
+                return;
+            }
+        }
+
         if (node.kind == Node::Kind::Showdown) {
-            deals.showdown(player, opponent_reach, node.payoff, node_util, worker.scratch);
+            street.showdown(player, opponent_reach, node.payoff, node_util, worker.scratch);
             return;
         }
 
         if (node.kind == Node::Kind::Fold) {
             const double payoff = player == OOP ? node.payoff : -node.payoff;
-            deals.fold(player, opponent_reach, payoff, node_util, worker.scratch);
+            street.fold(player, opponent_reach, payoff, node_util, worker.scratch);
             return;
         }
 
@@ -624,11 +592,11 @@ struct Tree {
                                  .subspan(node.offset, num_actions * reach.size());
 
             if (node.strategy_dirty) {
-                node.policy(storage.regret_sum, policy, work.totals);
+                compute_policy(node, storage.regret_sum, policy, work.totals);
                 node.strategy_dirty = false;
             }
         } else {
-            node.policy(storage.strategy_sum, policy, work.totals);
+            compute_policy(node, storage.strategy_sum, policy, work.totals);
         }
 
         std::ranges::fill(node_util, 0.0);
@@ -642,7 +610,7 @@ struct Tree {
 
             walk(node.children[action], player, acting ? next : own_reach,
                  acting ? opponent_reach : next, mode, update, depth + 1, work.action_util[action],
-                 owner);
+                 owner, street);
         };
 
         const bool parallel = depth == 0 && pool.size() > 1;
@@ -692,36 +660,50 @@ struct Tree {
         const auto& opp = deals.initial[index_of(opponent(player))];
 
         root_util.resize(own.size());
-        walk(root, player, own, opp, mode, update, 0, root_util, workers.front());
+        walk(root, player, own, opp, mode, update, 0, root_util, workers.front(), deals);
 
         return deals.expect(root_util, player) / deals.normalizer;
     }
 
-    void collect(const Node& node, std::string history, Result& result) const {
-        if (node.kind != Node::Kind::Decision) {
-            return;
+    void collect(const Node& node, std::string history, Result& result, const GameDeals& street,
+                 const plo::Runouts::Outcome* outcome = nullptr) const {
+        if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
+            if (node.kind == Node::Kind::Chance) {
+                for (size_t r = 0; r < runouts->rivers.size(); r++) {
+                    const auto& river = runouts->rivers[r];
+                    for (const auto& card : river.outcomes) {
+                        collect(node.children[r], history + "/river-" + card_name(card.card),
+                                result, river.deals, &card);
+                    }
+                }
+                return;
+            }
         }
+        if (node.kind != Node::Kind::Decision) return;
 
-        Values totals(deals.initial[index_of(node.player)].size());
+        const auto p = index_of(node.player);
+        Values totals(street.initial[p].size());
         Strategy s{history, node.player, node.actions, {}, Matrix(node.actions.size(), totals)};
-        node.policy(storage.strategy_sum, s.probabilities, totals);
+        compute_policy(node, storage.strategy_sum, s.probabilities, totals);
 
         if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
-            deals.expand_strategy(s);
+            street.expand_strategy(s);
         }
 
-        // Canonical solutions get their original hand names in SuitMapping::restore.
-        if (result.stats.canonical_board.empty()) {
-            s.hands.reserve(deals.hands[index_of(node.player)].size());
-            for (const auto& h : deals.hands[index_of(node.player)])
-                s.hands.push_back(h.name());
+        if (outcome) {
+            s.hands.reserve(outcome->original[p].size());
+            for (auto i : outcome->original[p])
+                s.hands.push_back(deals.hands[p][i].name());
+        } else if (result.stats.canonical_board.empty()) {
+            s.hands.reserve(street.hands[p].size());
+            for (const auto& hand : street.hands[p])
+                s.hands.push_back(hand.name());
         }
 
         result.strategies.push_back(std::move(s));
 
-        for (size_t a = 0; a < node.actions.size(); a++) {
-            collect(node.children[a], history + "/" + node.actions[a], result);
-        }
+        for (size_t a = 0; a < node.actions.size(); a++)
+            collect(node.children[a], history + "/" + node.actions[a], result, street, outcome);
     }
 };
 
@@ -730,12 +712,27 @@ Result train(const Spot& spot, const SolveConfig& config, Node& root, GameDeals&
              std::chrono::steady_clock::time_point start) {
     using Clock = std::chrono::steady_clock;
 
-    Tree<GameDeals> tree(root, std::move(deals), std::min(config.threads, root.actions.size()));
+    std::unique_ptr<plo::Runouts> runouts;
+    if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
+        if (spot.street() == Street::Turn)
+            runouts = std::make_unique<plo::Runouts>(spot, deals, config);
+    }
+    Tree<GameDeals> tree(root, std::move(deals), std::min(config.threads, root.actions.size()),
+                         std::move(runouts));
 
     using Mode = typename Tree<GameDeals>::Mode;
 
     Result result{};
     result.stats.threads = tree.pool.size();
+    result.stats.training_cells = tree.storage.regret_sum.size();
+
+    std::mt19937 generator(config.seed);
+    std::vector<IterationCount> visits;
+    if (tree.runouts) {
+        result.stats.legal_rivers = tree.runouts->legal_cards;
+        result.stats.river_representatives = tree.runouts->rivers.size();
+        visits.resize(tree.runouts->rivers.size());
+    }
 
     for (int p : {0, 1}) {
         result.stats.hands[p] = tree.deals.hands[p].size();
@@ -744,7 +741,8 @@ Result train(const Spot& spot, const SolveConfig& config, Node& root, GameDeals&
 
     if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
         result.stats.blocker_slots = tree.deals.slot_count();
-        if (config.suit_isomorphism) result.stats.canonical_board = spot.board;
+        if (config.suit_isomorphism && spot.street() != Street::Turn)
+            result.stats.canonical_board = spot.board;
     }
 
     const auto training_start = Clock::now();
@@ -753,6 +751,15 @@ Result train(const Spot& spot, const SolveConfig& config, Node& root, GameDeals&
     while (result.iterations < config.max_iterations) {
         result.iterations++;
         Update update(config, result.iterations);
+
+        if (config.sample_rivers) {
+            // Use the same public sample for both players and every history.
+            // Discount river regrets in visit time. Average in global time.
+            std::uniform_int_distribution<size_t> draw(0, visits.size() - 1);
+            tree.sample = draw(generator);
+            tree.sampled_update.emplace(config, ++visits[*tree.sample]);
+            tree.sampled_update->average_weight = update.average_weight;
+        }
 
         for (Player player : {OOP, IP}) {
             tree.evaluate(root, player, Mode::Train, &update);
@@ -784,41 +791,13 @@ Result train(const Spot& spot, const SolveConfig& config, Node& root, GameDeals&
         std::chrono::duration<double>(Clock::now() - training_start).count();
     result.oop_ev = spot.pot / 2.0 + tree.evaluate(root, OOP, Mode::Average);
     if (config.collect_strategies) {
-        tree.collect(root, "root", result);
+        tree.collect(root, "root", result, tree.deals);
     }
 
     return result;
 }
 
 }  // namespace
-
-std::vector<Chips> standard_bets(Chips pot, Chips stack, Game game) {
-    if (pot <= 0 || stack <= 0) {
-        throw std::invalid_argument("Pot and stack must be positive");
-    }
-
-    constexpr std::pair<int, int> pot_fractions[] = {
-        {1, 4}, {1, 3}, {1, 2}, {2, 3}, {3, 4}, {1, 1}, {5, 4}, {3, 2}, {2, 1}, {3, 1},
-    };
-
-    std::vector<Chips> bets;
-    const Chips maximum = game == Game::NLH ? stack : std::min(stack, pot);
-    const Chips cutoff = maximum == stack ? all_in_cutoff(stack) : maximum;
-
-    for (auto [numerator, denominator] : pot_fractions) {
-        // Round half chips up. An overbet can exceed the range of Chips before capping.
-        const auto amount = (1LL * pot * numerator + denominator / 2) / denominator;
-
-        if (amount >= cutoff) break;
-        if (amount == 0 || (!bets.empty() && bets.back() == amount)) continue;
-
-        bets.push_back(static_cast<Chips>(amount));
-    }
-
-    bets.push_back(maximum);
-
-    return bets;
-}
 
 namespace {
 
@@ -866,6 +845,19 @@ Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& 
             "Expected positive iterations, pot, stack and at least one bet");
     }
 
+    if (config.sample_rivers && spot.street() != Street::Turn)
+        throw std::invalid_argument("River sampling requires a four-card Omaha board");
+
+    if (spot.street() == Street::Turn) {
+        if (spot.pot + 2LL * spot.stack > std::numeric_limits<Chips>::max())
+            throw std::invalid_argument("Turn pot and stacks exceed the chip limit");
+
+        for (int percent : spot.river_bet_percent) {
+            if (percent <= 0 || percent > 100)
+                throw std::invalid_argument("Expected a river bet percentage from 1 to 100");
+        }
+    }
+
     std::set<Chips> seen;
 
     for (Chips b : spot.bets) {
@@ -886,14 +878,14 @@ Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& 
     }
 
     const auto start = std::chrono::steady_clock::now();
-    auto root = BettingTree(spot).open(OOP);
+    auto root = betting::build(spot);
 
     if (spot.game == Game::NLH) {
         return train(spot, config, root, Deals(spot, config), start);
     }
 
     auto ranges = prepare_ranges(spot, config, root);
-    if (!config.suit_isomorphism)
+    if (!config.suit_isomorphism || spot.street() == Street::Turn)
         return train(spot, config, root, plo::Deals(spot, config, std::move(ranges)), start);
 
     Spot canonical = spot;

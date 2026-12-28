@@ -1,3 +1,5 @@
+// Flatten the benchmark turn tree into levels and prepare dense payoff tables for each river.
+
 #pragma once
 
 #include "poker/betting_tree.hpp"
@@ -77,8 +79,8 @@ struct GameTree {
         nodes[id].first = first;
 
         if (node->kind == Node::Kind::Chance) {
-            branches.push_back({id, first, int(runouts.rivers.size()), -1});
-            for (size_t r = 0; r < runouts.rivers.size(); r++)
+            branches.push_back({id, first, int(runouts.branches.size()), -1});
+            for (size_t r = 0; r < runouts.branches.size(); r++)
                 nodes.push_back({&node->children.front(), int(r + 1), 0});
         } else if (node->kind == Node::Kind::Decision) {
             branches.push_back({id, first, int(node->children.size()), int(node->player)});
@@ -91,20 +93,20 @@ struct GameTree {
     }
 
     const plo::Deals& deals(int board) const {
-        return board == 0 ? turn : runouts.rivers[board - 1].deals;
+        return board == 0 ? turn : runouts.branches[board - 1].deals;
     }
 
     int hand_index(int board, int p, int i) const {
-        return board == 0 ? i : int(runouts.rivers[board - 1].parent[p][i]);
+        return board == 0 ? i : int(runouts.branches[board - 1].parent[p][i]);
     }
 
     // A board and its transpose are shared across every terminal on that
     // board. Keep the hero index contiguous for neighboring CUDA threads.
     std::vector<signed char> matrices(int hero) const {
         const int cells = width * width;
-        std::vector<signed char> result(2 * (1 + runouts.rivers.size()) * cells);
+        std::vector<signed char> result(2 * (1 + runouts.branches.size()) * cells);
 
-        for (int b = 0; b <= int(runouts.rivers.size()); b++) {
+        for (int b = 0; b <= int(runouts.branches.size()); b++) {
             const auto& hands = deals(b).hands;
             for (int i = 0; i < int(hands[0].size()); i++) {
                 const auto& oop = hands[0][i];
@@ -148,8 +150,8 @@ struct Replay {
             street.showdown(Player(hero), opponent, node->payoff, values, scratch);
         } else if (node->kind == Node::Kind::Chance) {
             plo::Runouts::Workspace work;
-            for (int r = 0; r < int(tree.runouts.rivers.size()); r++) {
-                const auto& river = tree.runouts.rivers[r];
+            for (int r = 0; r < int(tree.runouts.branches.size()); r++) {
+                const auto& river = tree.runouts.branches[r];
                 tree.runouts.gather<double>(river, 1 - hero, opponent, work);
                 auto child = walk(first + r, hero, best, work.reach[1 - hero]);
                 tree.runouts.scatter<double>(river, hero, child, values, false);

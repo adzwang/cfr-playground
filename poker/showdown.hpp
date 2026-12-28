@@ -1,3 +1,5 @@
+// Expose the Hold'em showdown sweep for sorted ranges and a terminal opponent reach vector.
+
 #pragma once
 
 #include "solver.hpp"

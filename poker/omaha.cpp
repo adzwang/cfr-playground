@@ -1,3 +1,5 @@
+// Index shared card subsets and use them to exclude blocked deals from fold and showdown values.
+
 #include "omaha.hpp"
 #include "omaha_cards.hpp"
 #include "omaha_symmetry.hpp"
@@ -40,12 +42,12 @@ void for_each_subset(std::span<const unsigned> ids, unsigned begin, unsigned end
 }
 
 // Every subset size is bounded both by the smaller range and by the deck.
-// For example, a turn has at most 1,128 distinct pairs across both ranges.
+// For example, a flop has at most 1,176 distinct pairs across both ranges.
 size_t slot_bound(int cards, size_t hands) {
     size_t slots = 0;
 
     for (int i = 1; i <= cards; i++) {
-        slots += std::min(hands * combinations(cards, i), combinations(deck_size - 4, i));
+        slots += std::min(hands * combinations(cards, i), combinations(deck_size - 3, i));
     }
 
     return slots;

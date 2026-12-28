@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure two-street training, exact evaluation and peak process memory on Linux."""
+"""Measure multi-street training, exact evaluation and peak process memory on Linux."""
 
 import argparse
 from pathlib import Path
@@ -28,8 +28,8 @@ def measure(binary, case, iterations, flags):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("bazel-bin/poker/river"))
-    turns = [case for case in CASES if case.startswith("turn")]
-    parser.add_argument("--case", choices=turns, default="turn4")
+    cases = [case for case in CASES if case.startswith(("turn", "flop"))]
+    parser.add_argument("--case", choices=cases, default="turn4")
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--fp32", action="store_true", help="Train in single precision")
@@ -42,9 +42,10 @@ def main():
     if not Path("/usr/bin/time").is_file():
         parser.error("Peak memory measurement needs GNU time")
 
-    modes = {"exact": [], "grouped": ["--isomorphism"],
-             "sampled": ["--sample-rivers", "--seed=7"],
-             "both": ["--isomorphism", "--sample-rivers", "--seed=7"]}
+    modes = {"exact": [], "grouped": ["--isomorphism"]}
+    if args.case.startswith("turn"):
+        modes["sampled"] = ["--sample-rivers", "--seed=7"]
+        modes["both"] = ["--isomorphism", "--sample-rivers", "--seed=7"]
     if args.fp32:
         for flags in modes.values():
             flags.append("--fp32")

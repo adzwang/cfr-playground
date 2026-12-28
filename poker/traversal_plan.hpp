@@ -1,3 +1,5 @@
+// Choose disjoint betting subtrees for parallel traversal and schedule their shared decisions.
+
 #pragma once
 
 #include "betting_tree.hpp"
@@ -29,21 +31,21 @@ struct TraversalPlan {
     std::vector<Job> jobs;            // Independent subtrees, largest first
 
     TraversalPlan(const Node& root, Street street, size_t requested) {
-        const bool turn = street == Street::Turn;
+        const bool multistreet = street != Street::River;
         // Each opening bet, plus every IP action after OOP checks.
         const size_t openings = root.actions.size() + root.children.front().actions.size() - 1;
-        threads = std::min(requested, turn ? openings : root.actions.size());
+        threads = std::min(requested, multistreet ? openings : root.actions.size());
         if (threads == 1) return;
 
         // Smaller jobs give a worker finishing early a chance to help.
         // A river-only solve retains the original one-job-per-action plan.
-        const size_t target = turn ? cost(root) / (3 * threads) : 0;
-        split(root, 0, 0, 0, target, turn);
+        const size_t target = multistreet ? cost(root) / (3 * threads) : 0;
+        split(root, 0, 0, 0, target, multistreet);
         std::ranges::stable_sort(jobs, std::greater{}, &Job::cost);
     }
 
 private:
-    // One river template per history is enough to compare their relative sizes.
+    // One betting template per history is enough to compare their relative sizes.
     static size_t cost(const Node& node) {
         size_t total = 1;
         for (const auto& child : node.children)
@@ -52,16 +54,16 @@ private:
     }
 
     void split(const Node& node, size_t parent, size_t action, size_t depth, size_t target,
-               bool turn) {
+               bool multistreet) {
         const size_t index = decisions.size();
         decisions.push_back({parent, action, depth});
 
         for (size_t a = 0; a < node.children.size(); a++) {
             auto& child = node.children[a];
-            const size_t weight = turn ? cost(child) : 1;
+            const size_t weight = multistreet ? cost(child) : 1;
 
-            if (turn && child.kind == Node::Kind::Decision && weight > target) {
-                split(child, index, a, depth + 1, target, turn);
+            if (multistreet && child.kind == Node::Kind::Decision && weight > target) {
+                split(child, index, a, depth + 1, target, multistreet);
             } else {
                 jobs.push_back({index, a, weight});
             }

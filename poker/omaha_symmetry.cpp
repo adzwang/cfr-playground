@@ -1,3 +1,5 @@
+// Find suit permutations preserving a spot, group equivalent hands and restore original combo names.
+
 #include "omaha_symmetry.hpp"
 #include "omaha_cards.hpp"
 

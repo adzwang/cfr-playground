@@ -1,3 +1,5 @@
+// Validate public cards and cache ranks for Omaha's two-hole-card, three-board-card rule.
+
 #include "omaha_cards.hpp"
 
 #include <algorithm>
@@ -40,8 +42,8 @@ std::string Hand::name() const {
 }
 
 Board::Board(std::string_view board) {
-    if (board.size() != 8 && board.size() != 10)
-        throw std::invalid_argument("Expected four or five board cards");
+    if (board.size() != 6 && board.size() != 8 && board.size() != 10)
+        throw std::invalid_argument("Expected three, four or five board cards");
     count = board.size() / 2;
 
     for (int i = 0; i < count; i++) {

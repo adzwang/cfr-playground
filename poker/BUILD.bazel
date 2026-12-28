@@ -2,6 +2,19 @@ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools:copts.bzl", "COPTS")
 
+config_setting(
+    name = "cuda_enabled",
+    define_values = {"poker_cuda": "true"},
+)
+
+# Embed the kernel so both bazel run and the standalone binary find it.
+genrule(
+    name = "terminal_source",
+    srcs = ["gpu/layout.hpp", "gpu/terminals.cu"],
+    outs = ["gpu/terminals.inc"],
+    cmd = """(echo 'R"cuda('; cat $(SRCS); echo ')cuda"') > $@""",
+)
+
 cc_library(
     name = "card",
     hdrs = ["card.hpp"],
@@ -24,7 +37,20 @@ cc_library(
         "root_workers.hpp",
         "solver.cpp",
         "traversal_plan.hpp",
-    ],
+    ] + select({
+        ":cuda_enabled": [
+            "gpu/device.hpp",
+            "gpu/layout.hpp",
+            "gpu/terminals.cpp",
+            "gpu/terminals.hpp",
+            ":terminal_source",
+        ],
+        "//conditions:default": [],
+    }),
+    local_defines = select({
+        ":cuda_enabled": ["POKER_CUDA"],
+        "//conditions:default": [],
+    }),
     hdrs = [
         "omaha.hpp",
         "showdown.hpp",
@@ -32,7 +58,10 @@ cc_library(
     ],
     copts = COPTS,
     visibility = ["//poker/benchmark:__pkg__"],
-    deps = [":card"],
+    deps = [":card"] + select({
+        ":cuda_enabled": ["@local_cuda//:cuda"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_binary(
@@ -40,6 +69,11 @@ cc_binary(
     srcs = ["main.cpp"],
     copts = COPTS,
     deps = [":solver"],
+)
+
+alias(
+    name = "flop",
+    actual = ":river",
 )
 
 alias(
@@ -120,6 +154,32 @@ cc_test(
     size = "small",
     srcs = ["turn_test.cpp"],
     copts = COPTS,
+    deps = [
+        ":solver",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "flop_test",
+    size = "small",
+    srcs = ["flop_test.cpp"],
+    copts = COPTS,
+    deps = [
+        ":solver",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "gpu_test",
+    srcs = ["gpu/terminals_test.cpp"],
+    copts = COPTS,
+    tags = ["manual", "requires-gpu"],
+    target_compatible_with = select({
+        ":cuda_enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
     deps = [
         ":solver",
         "@googletest//:gtest_main",

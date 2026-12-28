@@ -1,9 +1,9 @@
 # Heads-up poker solver
 
 Solves NLH by default. Pass `--game=plo4`, `plo5` or `plo6` for Omaha and see
-[the Omaha guide](omaha.md) for its ranges and betting rules. A four-card Omaha
-board selects the [two-street turn solver](turn.md). Five cards select a
-river solve for NLH or Omaha.
+[the Omaha guide](omaha.md) for its ranges and betting rules. For Omaha, three board
+cards select the [flop solver](flop.md) and four select the [turn solver](turn.md).
+Five cards select a river solve for NLH or Omaha.
 
 Run these from the repository root. Bazel builds the executable before running it.
 
@@ -222,11 +222,13 @@ every pair. This bound applies to one showdown evaluation.
   Each traversal handles a vector of hands. At showdown, two passes over
   sorted hands count weaker and stronger opponent hands, subtracting blocked
   cards. Ties have zero value relative to half the starting pot.
-* Training uses three flat arrays across the tree for current strategies,
-  cumulative regrets and accumulated strategies. Each decision owns the
-  same slice in each array. Its row for action `a` starts at
-  `node.offset + a * hand_count`, where `hand_count` belongs to the acting
-  player. Returned strategies still use `probabilities[action][hand]`.
+* Training uses two flat arrays for cumulative regrets and accumulated
+  strategies. Workers compute action probabilities from positive regrets
+  into temporary space reused at each depth. Each decision owns the
+  same slice in each array. On each board its row for action `a` starts at
+  `board_offset + a * hand_count`, where `hand_count` belongs to the acting
+  player. See the [board layout](turn.md#memory-layout-and-precision).
+  Returned strategies still use `probabilities[action][hand]`.
 * Reported strategies are averages weighted by each player's own reach.
   EV includes the share of the starting pot and deducts river contributions.
   Exploitability is the mean of both players' gains from switching to a best

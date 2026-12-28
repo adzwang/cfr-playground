@@ -1,6 +1,8 @@
 # PLO4 turn precision and traversal experiments
 
-These measurements predate the flat execution tree. They used isolated
+These historical measurements used a third array for cached action probabilities.
+Current builds only store regret and strategy sums, reducing the figures for
+training arrays by one third. The initial measurements predate the flat execution tree. They used isolated
 builds with dynamic subtree scheduling, the same worker synchronization
 and the same betting rules. The current solver offers FP32 training with
 `--fp32` and defaults to doubles. See the [benchmark guide](README.md#two-street-measurements)

@@ -1,3 +1,5 @@
+// Declare suit permutations that preserve the board and both players' weighted Omaha ranges.
+
 #pragma once
 
 #include "omaha.hpp"

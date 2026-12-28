@@ -1,3 +1,5 @@
+// Parse a command-line spot and solver options, then print estimates, progress, EVs and strategies.
+
 #include "omaha.hpp"
 #include "solver.hpp"
 
@@ -129,20 +131,22 @@ int main(int argc, char** argv) try {
             std::cout
                 << "Usage: bazel run //poker:river -- [BOARD OOP IP POT STACK BETS ITERATIONS "
                    "[RAISES]] [options]\n"
-                   "--game=nlh|plo4|plo5|plo6  --memory-mib=2048 (Omaha estimate)\n"
+                   "--game=nlh|plo4|plo5|plo6  --memory-mib=2048 (Omaha estimate) --estimate\n"
                    "Ranges: all, @path or exact combos like AsAhKcKd:0.5,JsJh9s9h.\n"
                    "NLH accepts QQ+,AKs. Omaha accepts AA,QQ+&side<=8,rundown&ds.\n"
                    "Omaha suits: ss, ds, ts, rainbow, monotone, max-suit=3, suits=22,\n"
                    "top2=same, top2=different or pattern=abab (highest rank first).\n"
                    "Use --count BOARD RANGE to count Omaha combos. Bets: standard or 25,50,100.\n"
                    "Raises: click,2.5x,3x,4x,max (legal maximum always included).\n"
-                   "Both seats at every turn raise, IP facing a lead on the river.\n"
+                   "Both seats at every flop or turn raise, IP facing a lead on the river.\n"
                    "click or 2x repeats the last increment. Larger sizes multiply the total.\n"
                    "--threads=1 --stats --full-precision  Omaha: --isomorphism --sparse --fp32\n"
                    "--target=0.001 (fraction of pot) --interval=100 --progress --summary\n"
+                   "--gpu-terminals (CUDA build, Omaha FP32, one CPU worker)\n"
                    "--algorithm=cfr+|cfr|dcfr --delay=0 --linear\n"
-                   "Four board cards select Omaha turn. --river-bets=pot|standard|25,50,100\n"
-                   "River bets are percentages of the new pot. --sample-rivers --seed=1\n";
+                   "Omaha accepts 3 to 5 board cards. --turn-bets and --river-bets take "
+                   "pot|standard|25,50,100\n"
+                   "Later bets are percentages of the new pot. --sample-rivers --seed=1\n";
             return 0;
         }
 
@@ -154,25 +158,32 @@ int main(int argc, char** argv) try {
             spot.game = Game::PLO6;
         } else if (arg == "--game=nlh") {
             spot.game = Game::NLH;
+        } else if (arg == "--gpu-terminals") {
+            config.gpu_terminals = true;
+            config.fp32 = true;
         } else if (arg == "--fp32") {
             config.fp32 = true;
         } else if (arg == "--sample-rivers") {
             config.sample_rivers = true;
         } else if (arg.starts_with("--seed=")) {
             config.seed = number<std::uint32_t>(arg.substr(7));
-        } else if (arg.starts_with("--river-bets=")) {
-            const auto menu = arg.substr(13);
-            spot.river_bet_percent.clear();
+        } else if (arg.starts_with("--river-bets=") || arg.starts_with("--turn-bets=")) {
+            const auto menu = arg.substr(arg.find('=') + 1);
+            auto& sizes =
+                arg.starts_with("--turn-bets=") ? spot.turn_bet_percent : spot.river_bet_percent;
+            sizes.clear();
             if (menu == "pot")
-                spot.river_bet_percent = {100};
+                sizes = {100};
             else if (menu != "standard") {
                 for (auto percent : split_list(menu))
-                    spot.river_bet_percent.push_back(number(percent));
+                    sizes.push_back(number(percent));
             }
         } else if (arg.starts_with("--memory-mib=")) {
             config.omaha_memory_mib = number<size_t>(arg.substr(13));
         } else if (arg.starts_with("--threads=")) {
             config.threads = number<size_t>(arg.substr(10));
+        } else if (arg == "--estimate") {
+            config.estimate_only = true;
         } else if (arg == "--stats") {
             stats = true;
         } else if (arg == "--isomorphism") {
@@ -272,20 +283,39 @@ int main(int argc, char** argv) try {
 
     auto result = river::solve(spot, config);
 
+    if (config.estimate_only) {
+        const auto& info = result.stats;
+        constexpr double mib = 1024 * 1024;
+        std::cout << "Training tables (MiB)  flop " << info.street_bytes[0] / mib << "  turn "
+                  << info.street_bytes[1] / mib << "  river " << info.street_bytes[2] / mib
+                  << "  total " << info.training_bytes / mib << "\nExecution tree (MiB) "
+                  << info.execution_bytes / mib << '\n';
+        if (info.estimated_bytes)
+            std::cout << "Estimated solve (MiB) " << info.estimated_bytes / mib << '\n';
+        return 0;
+    }
+
     if (stats) {
         const auto& info = result.stats;
+        std::cerr << "execution_bytes=" << info.execution_bytes
+                  << " estimated_bytes=" << info.estimated_bytes << " ";
         std::cerr << "threads=" << info.threads << " hands=" << info.hands[0] << ","
                   << info.hands[1] << " representatives=" << info.policy_rows[0] << ","
                   << info.policy_rows[1] << " slots=" << info.blocker_slots
                   << " iteration_seconds=" << info.iteration_seconds;
-        if (config.fp32) {
-            std::cerr << " training=fp32";
-            if (!info.legal_rivers) std::cerr << " training_bytes=" << info.training_bytes;
+        if (config.gpu_terminals) {
+            std::cerr << " gpu_batches=" << info.gpu_batches << " gpu_folds=" << info.gpu_folds
+                      << " gpu_showdowns=" << info.gpu_showdowns;
+        }
+        if (config.fp32) std::cerr << " training=fp32";
+        std::cerr << " training_bytes=" << info.training_bytes;
+        if (info.legal_turns) {
+            std::cerr << " turns=" << info.legal_turns
+                      << " turn_representatives=" << info.turn_representatives;
         }
         if (info.legal_rivers) {
             std::cerr << " rivers=" << info.legal_rivers
                       << " river_representatives=" << info.river_representatives
-                      << " training_bytes=" << info.training_bytes
                       << " chance=" << (config.sample_rivers ? "sampled" : "exact");
         }
         if (!info.canonical_board.empty()) std::cerr << " canonical_board=" << info.canonical_board;

@@ -1,3 +1,5 @@
+// Traverse the game for alternating CFR updates, evaluate best responses and export average strategies.
+
 #include "solver.hpp"
 #include "betting_tree.hpp"
 #include "omaha.hpp"
@@ -5,6 +7,10 @@
 #include "root_workers.hpp"
 #include "showdown.hpp"
 #include "traversal_plan.hpp"
+
+#ifdef POKER_CUDA
+#include "gpu/terminals.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -254,23 +260,22 @@ void showdown(const Range& own_hands, const Range& opponent_hands,
 
 namespace {
 
-// Every decision uses the same slice in all three arrays. The action rows
+// Every decision uses the same slice in both arrays. The action rows
 // within a decision are contiguous and each contains one entry per hand.
 template <typename Real>
 struct TrainingStorage {
     using Values = std::vector<Real>;
-    Values current_strategy;
     Values regret_sum;
     Values strategy_sum;
 
-    explicit TrainingStorage(size_t cells)
-        : current_strategy(cells), regret_sum(cells), strategy_sum(cells) {}
+    explicit TrainingStorage(size_t cells) : regret_sum(cells), strategy_sum(cells) {}
 };
 
 template <typename Real>
 struct MatrixView {
     std::span<Real> entries;
     size_t hands;
+    size_t offset;  // Same slice for regrets and cumulative strategies.
 
     std::span<Real> operator[](size_t action) const {
         return entries.subspan(action * hands, hands);
@@ -376,37 +381,58 @@ void normalise(std::span<const Stored> weights, const std::vector<Real>& totals,
     }
 }
 
-// Flatten once before the pool starts. Execution records are contiguous
-// siblings. CFR arrays retain the original depth-first allocation order.
-// The action labels stay in the unexpanded templates for strategy export.
+// Betting actions depend on commitments, not on the cards. Store one executable
+// template per history. Within each decision the boards have disjoint slices
+// of the training arrays, ordered by board, then action, then private hand.
 struct ExecutionTree {
+    using Widths = std::array<size_t, 2>;
+
     std::vector<ExecutionNode> nodes;
     size_t cells = 0;
+    std::array<size_t, 3> street_cells{};
 
-    ExecutionTree(const Node& root, const auto& initial, const plo::Runouts* runouts) {
-        const auto rivers = runouts ? runouts->rivers.size() : 0;
-        nodes.reserve(count(root, rivers));
+    ExecutionTree(const Node& root, const auto& initial, plo::Runouts* runouts) {
+        widths[0] = {initial[0].size(), initial[1].size()};
+        if (runouts) index_boards(*runouts, 1);
+
+        nodes.reserve(count(root));
         nodes.emplace_back();
-        emit(root, 0, initial, runouts);
+        emit(root, 0, 0);
     }
 
-    auto& child(this auto& tree, const ExecutionNode& node, size_t action) {
-        return tree.nodes[node.first_child + action];
+    const ExecutionNode& child(const ExecutionNode& node, size_t action) const {
+        return nodes[node.first_child + action];
+    }
+
+    static size_t offset(const ExecutionNode& node, const plo::Runouts::Branch* board) {
+        if (!board) return node.offset;
+        return node.offset + board->first_row[index_of(node.player)] * node.actions;
     }
 
 private:
-    static size_t count(const Node& node, size_t rivers) {
-        if (node.kind == Node::Kind::Chance) {
-            return 1 + rivers * count(node.children.front(), 0);
-        }
+    // Sum the actual policy widths at each distance from the starting street.
+    // Dead hands and suit-equivalent hands never claim an extra row.
+    std::array<Widths, 3> widths{};
 
+    void index_boards(plo::Runouts& cards, size_t level) {
+        auto& rows = widths.at(level);
+        for (auto& board : cards.branches) {
+            board.first_row = rows;
+            for (size_t p : {0, 1})
+                rows[p] += board.deals.initial[p].size();
+
+            if (board.next) index_boards(*board.next, level + 1);
+        }
+    }
+
+    static size_t count(const Node& node) {
         size_t total = 1;
         for (const auto& child : node.children)
-            total += count(child, rivers);
+            total += count(child);
         return total;
     }
 
-    void emit(const Node& source, size_t index, const auto& initial, const plo::Runouts* runouts) {
+    void emit(const Node& source, size_t index, size_t level) {
         auto& node = nodes[index];
         node.kind = source.kind;
         node.player = source.player;
@@ -416,55 +442,105 @@ private:
             return;
         }
 
+        if (node.kind == Node::Kind::Decision) {
+            node.offset = cells;
+            node.actions = source.actions.size();
+            const auto entries = node.actions * widths.at(level)[index_of(node.player)];
+            street_cells[level] += entries;
+            cells += entries;
+        } else {
+            level++;
+        }
+
         const size_t first = nodes.size();
         node.first_child = first;
-
-        if (node.kind == Node::Kind::Chance) {
-            nodes.resize(first + runouts->rivers.size());
-            for (size_t r = 0; r < runouts->rivers.size(); r++) {
-                emit(source.children.front(), first + r, runouts->rivers[r].deals.initial, nullptr);
-            }
-            return;
-        }
-
-        node.offset = cells;
-        node.actions = source.actions.size();
-        cells += node.actions * initial[index_of(node.player)].size();
-
         nodes.resize(first + source.children.size());
-        for (size_t a = 0; a < source.children.size(); a++) {
-            emit(source.children[a], first + a, initial, runouts);
-        }
+        for (size_t a = 0; a < source.children.size(); a++)
+            emit(source.children[a], first + a, level);
     }
 };
 
 template <typename Stored, typename Real>
-void compute_policy(const ExecutionNode& node, const std::vector<Stored>& weights, auto& strategy,
+void compute_policy(size_t actions, std::span<const Stored> weights, auto& strategy,
                     std::vector<Real>& totals) {
     const auto hands = totals.size();
-    const Real uniform = Real{1} / node.actions;
+    const Real uniform = Real{1} / actions;
+
+    // Fold/call and check/bet dominate small menus. Keep the two weights
+    // in registers and avoid writing and rereading a separate row of totals.
+    if (actions == 2) {
+        const auto* first = weights.data();
+        const auto* second = first + hands;
+        Real* __restrict__ left = strategy[0].data();
+        Real* __restrict__ right = strategy[1].data();
+
+        namespace simd = std::experimental;
+        using Batch = simd::native_simd<Real>;
+        size_t hand = 0;
+
+        for (; hand + Batch::size() <= hands; hand += Batch::size()) {
+            auto a = simd::max(Batch(first + hand, simd::element_aligned), Batch(Real{0}));
+            auto b = simd::max(Batch(second + hand, simd::element_aligned), Batch(Real{0}));
+            auto sum = a + b;
+            const auto empty = sum == Real{0};
+
+            simd::where(empty, sum) = Real{1};
+            simd::where(empty, a) = uniform;
+            simd::where(empty, b) = uniform;
+
+            (a / sum).copy_to(left + hand, simd::element_aligned);
+            (b / sum).copy_to(right + hand, simd::element_aligned);
+        }
+
+        for (; hand < hands; hand++) {
+            const Real a = std::max(Real{0}, Real(first[hand]));
+            const Real b = std::max(Real{0}, Real(second[hand]));
+            const Real sum = a + b;
+            const Real divisor = sum > 0 ? sum : Real{1};
+
+            left[hand] = sum > 0 ? a / divisor : uniform;
+            right[hand] = sum > 0 ? b / divisor : uniform;
+        }
+        return;
+    }
 
     std::ranges::fill(totals, Real{0});
 
-    for (size_t action = 0; action < node.actions; action++) {
-        const auto row = std::span(weights).subspan(node.offset + action * hands, hands);
+    for (size_t action = 0; action < actions; action++) {
+        const auto row = weights.subspan(action * hands, hands);
 
         for (size_t hand = 0; hand < hands; hand++) {
             totals[hand] += std::max(Real{0}, Real(row[hand]));
         }
     }
 
-    for (size_t action = 0; action < node.actions; action++) {
-        const auto row = std::span(weights).subspan(node.offset + action * hands, hands);
+    for (size_t action = 0; action < actions; action++) {
+        const auto row = weights.subspan(action * hands, hands);
         normalise(row, totals, uniform, std::span(strategy[action]));
     }
 }
 
-// Keep the selected hands from the memory check. Only "all" has a closed-form
-// count, so defer allocating it until the whole tree fits the budget.
-std::array<plo::Range, 2> prepare_ranges(const Spot& spot, const SolveConfig& config,
-                                         const Node& root, const TraversalPlan& plan) {
-    constexpr size_t mib = 1024 * 1024;
+constexpr size_t mib = 1024 * 1024;
+
+void check_memory(size_t bytes, const SolveConfig& config) {
+    const size_t estimate = bytes / mib + (bytes % mib != 0);
+    if (estimate > config.omaha_memory_mib) {
+        throw std::invalid_argument(
+            "Estimated Omaha solve size " + std::to_string(estimate) + " MiB exceeds " +
+            std::to_string(config.omaha_memory_mib) +
+            " MiB budget. Narrow ranges, simplify the tree or adjust --memory-mib.");
+    }
+}
+
+struct OmahaInput {
+    std::array<plo::Range, 2> ranges;
+    size_t overhead;
+};
+
+// First bound the cost of building the board data. Once we know which
+// boards and hands survive, we can count the two training arrays exactly.
+OmahaInput prepare_ranges(const Spot& spot, const SolveConfig& config, const Node& root,
+                          const TraversalPlan& plan) {
     std::array<plo::Range, 2> ranges;
     std::array<size_t, 2> counts{};
 
@@ -489,7 +565,6 @@ std::array<plo::Range, 2> prepare_ranges(const Spot& spot, const SolveConfig& co
     // FP32 training and double evaluation reuse the same cards, ranks and tree.
     // Allow separate typed scratch buffers for the two passes.
     const size_t scratch_threads = config.fp32 ? threads + (threads + 1) / 2 : threads;
-    const size_t storage_bytes = config.fp32 ? sizeof(float) : sizeof(double);
     size_t bytes =
         plo::Deals::estimate_bytes(spot.game, oop, ip, scratch_threads, config.suit_isomorphism);
     if (config.fp32) bytes += (oop + ip) * sizeof(float);
@@ -499,24 +574,27 @@ std::array<plo::Range, 2> prepare_ranges(const Spot& spot, const SolveConfig& co
             (oop + ip) * (sizeof(std::pair<std::uint64_t, std::string>) + sizeof(std::uint64_t));
     }
 
-    if (spot.street() == Street::Turn) {
+    if (spot.street() != Street::River) {
         // Per-board ranks, blocker rows, reach projections and output mappings.
         // The much larger subset ID lists are shared by all river boards.
-        bytes += plo::Runouts::estimate_bytes(oop + ip, scratch_threads);
+        bytes += plo::Runouts::estimate_bytes(oop + ip, scratch_threads, spot.street());
     }
 
+    size_t export_bytes = 0;
     bytes += sizeof(Node);
     std::vector<size_t> scratch;
 
     auto account = [&](auto& self, const Node& node, size_t depth, size_t copies) -> void {
-        // Templates are held once. Only execution records and policy rows
-        // are replicated for each river.
+        // Each betting history has one execution record. Export, if requested,
+        // still needs the physical boards and original hand names.
         bytes +=
             node.children.capacity() * sizeof(Node) + node.actions.capacity() * sizeof(std::string);
-        bytes += copies * sizeof(ExecutionNode);
+        bytes += sizeof(ExecutionNode);
 
         if (node.kind == Node::Kind::Chance) {
-            self(self, node.children.front(), depth + 1, plo::Runouts::max_rivers);
+            const bool flop = spot.street() == Street::Flop && copies == 1;
+            const size_t cards = flop ? plo::Runouts::max_turns : plo::Runouts::max_rivers;
+            self(self, node.children.front(), depth + 1, copies * cards);
             return;
         }
         if (node.kind != Node::Kind::Decision) return;
@@ -524,11 +602,9 @@ std::array<plo::Range, 2> prepare_ranges(const Spot& spot, const SolveConfig& co
         const size_t hands = node.player == OOP ? oop : ip;
         const size_t actions = node.actions.size();
 
-        bytes += copies * hands * actions * 3 * storage_bytes;
-
         if (config.collect_strategies) {
-            bytes += copies *
-                     (hands * (actions * sizeof(double) + sizeof(std::string)) + sizeof(Strategy));
+            export_bytes += copies * (hands * (actions * sizeof(double) + sizeof(std::string)) +
+                                      sizeof(Strategy));
         }
 
         // A chance node consumes a depth without a decision workspace.
@@ -555,14 +631,7 @@ std::array<plo::Range, 2> prepare_ranges(const Spot& spot, const SolveConfig& co
     }
 
     bytes += work_bytes + (config.fp32 ? work_bytes / 2 : 0);
-    const size_t estimate = (bytes + mib - 1) / mib;
-
-    if (estimate > config.omaha_memory_mib) {
-        throw std::invalid_argument(
-            "Estimated Omaha solve size " + std::to_string(estimate) + " MiB exceeds " +
-            std::to_string(config.omaha_memory_mib) +
-            " MiB budget. Narrow ranges, simplify the tree or adjust --memory-mib.");
-    }
+    check_memory(bytes + (config.estimate_only ? 0 : export_bytes), config);
 
     for (size_t p : {0, 1}) {
         if (spot.ranges[p] == "all") {
@@ -570,7 +639,7 @@ std::array<plo::Range, 2> prepare_ranges(const Spot& spot, const SolveConfig& co
         }
     }
 
-    return ranges;
+    return {std::move(ranges), bytes + export_bytes};
 }
 
 enum class Mode { Train, Average, BestResponse };
@@ -587,12 +656,14 @@ struct Traversal {
     struct alignas(64) Worker {
         std::deque<Workspace> workspaces;
         Values job_reach;
+        // Turn reach and values must survive the nested river traversal.
+        plo::Runouts::WorkspaceFor<Real> turn;
         plo::Runouts::WorkspaceFor<Real> river;
         typename GameDeals::template ScratchFor<Real> scratch;
     };
 
     struct SplitState {
-        ExecutionNode* node;
+        const ExecutionNode* node;
         Workspace work;
         Policy policy;
         std::array<const Values*, 2> reach;
@@ -600,7 +671,7 @@ struct Traversal {
 
     const GameDeals& deals;
     const plo::Runouts* runouts;
-    ExecutionTree& execution;
+    const ExecutionTree& execution;
     TrainingStorage<Stored>& storage;
     RootWorkers& pool;
     const TraversalPlan& plan;
@@ -612,7 +683,7 @@ struct Traversal {
     std::vector<SplitState> split;
     std::vector<Worker> workers;
 
-    Traversal(const GameDeals& game, const plo::Runouts* rivers, ExecutionTree& nodes,
+    Traversal(const GameDeals& game, const plo::Runouts* rivers, const ExecutionTree& nodes,
               TrainingStorage<Stored>& arrays, RootWorkers& threads, const TraversalPlan& schedule)
         : deals(game),
           runouts(rivers),
@@ -648,42 +719,114 @@ struct Traversal {
             return deals.initial;
     }
 
-    void walk_chance(ExecutionNode& node, Player player, const Values& own_reach,
+    void walk_chance(const ExecutionNode& node, Player player, const Values& own_reach,
                      const Values& opponent_reach, Mode mode, const Step* update, size_t depth,
-                     Values& values, Worker& worker) {
+                     Values& values, Worker& worker, const plo::Runouts& cards) {
         const auto p = index_of(player);
-        auto& work = worker.river;
+        auto& work = cards.branches.front().next ? worker.turn : worker.river;
         std::ranges::fill(values, 0.0);
 
         const bool sampled = mode == Mode::Train && sample.has_value();
         const size_t first = sampled ? *sample : 0;
-        const size_t end = sampled ? first + 1 : runouts->rivers.size();
+        const size_t end = sampled ? first + 1 : cards.branches.size();
 
-        for (size_t r = first; r < end; r++) {
-            const auto& river = runouts->rivers[r];
-            runouts->gather<Real>(river, p, own_reach, work);
-            runouts->gather<Real>(river, 1 - p, opponent_reach, work);
+        for (size_t i = first; i < end; i++) {
+            const auto& branch = cards.branches[i];
+            cards.gather<Real>(branch, p, own_reach, work);
+            cards.gather<Real>(branch, 1 - p, opponent_reach, work);
             work.values.resize(work.reach[p].size());
 
-            walk(execution.child(node, r), player, work.reach[p], work.reach[1 - p], mode,
-                 sampled ? &*sampled_update : update, depth + 1, work.values, worker, river.deals);
+            walk(execution.child(node, 0), player, work.reach[p], work.reach[1 - p], mode,
+                 sampled ? &*sampled_update : update, depth + 1, work.values, worker, branch.deals,
+                 &branch);
 
-            runouts->scatter<Real>(river, p, work.values, values, sampled);
+            cards.scatter<Real>(branch, p, work.values, values, sampled);
         }
     }
 
+#ifdef POKER_CUDA
+    std::unique_ptr<plo::TerminalBatch> gpu;
+    std::deque<Workspace> ahead;
+
+    static plo::Terminal terminal(const ExecutionNode& node, const plo::Deals& board, Player player,
+                                  const Values& reach) {
+        const bool showdown = node.kind == Node::Kind::Showdown;
+        const float payoff = showdown || player == OOP ? node.payoff : -node.payoff;
+        return {&board, reach, payoff, showdown};
+    }
+
+    // Only the opponent's reach enters a terminal payoff. Their regrets
+    // stay fixed during this player's update, so we can read ahead without
+    // knowing the results of the current player's earlier decisions.
+    std::generator<plo::Terminal> terminals(const ExecutionNode& node, Player player,
+                                            const Values& reach, size_t depth,
+                                            const plo::Deals& street,
+                                            const plo::Runouts::Branch* board = nullptr) {
+        if (node.kind == Node::Kind::Fold || node.kind == Node::Kind::Showdown) {
+            co_yield terminal(node, street, player, reach);
+            co_return;
+        }
+
+        if (node.kind == Node::Kind::Chance) {
+            const auto& cards = board ? *board->next : *runouts;
+            const auto p = index_of(opponent(player));
+            plo::Runouts::WorkspaceFor<Real> work;
+            const size_t first = sample.value_or(0);
+            const size_t end = sample ? first + 1 : cards.branches.size();
+
+            for (size_t i = first; i < end; i++) {
+                const auto& branch = cards.branches[i];
+                cards.gather<Real>(branch, p, reach, work);
+                co_yield std::ranges::elements_of(terminals(execution.child(node, 0), player,
+                                                            work.reach[p], depth + 1, branch.deals,
+                                                            &branch));
+            }
+            co_return;
+        }
+
+        if (ahead.size() <= depth) ahead.resize(depth + 1);
+        auto& work = ahead[depth];
+        const bool propagate = node.player != player;
+        Policy policy{};
+        if (propagate) {
+            work.strategy.resize(node.actions * reach.size());
+            work.totals.resize(reach.size());
+            work.next_reach.resize(reach.size());
+            policy = {work.strategy, reach.size(), execution.offset(node, board)};
+            fill_policy(node, Mode::Train, work, policy);
+        }
+
+        for (size_t action = 0; action < node.actions; action++) {
+            if (propagate) action_reach(reach, policy[action], work.next_reach);
+            co_yield std::ranges::elements_of(terminals(execution.child(node, action), player,
+                                                        propagate ? work.next_reach : reach,
+                                                        depth + 1, street, board));
+        }
+    }
+#endif
+
     // Writes one counterfactual value per hand of player. Opponent reach is
     // already included at the leaves, so opponent branches simply add.
-    void walk(ExecutionNode& node, Player player, const Values& own_reach,
+    void walk(const ExecutionNode& node, Player player, const Values& own_reach,
               const Values& opponent_reach, Mode mode, const Step* update, size_t depth,
-              Values& node_util, Worker& worker, const GameDeals& street) {
+              Values& node_util, Worker& worker, const GameDeals& street,
+              const plo::Runouts::Branch* board = nullptr) {
         if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
             if (node.kind == Node::Kind::Chance) {
                 walk_chance(node, player, own_reach, opponent_reach, mode, update, depth, node_util,
-                            worker);
+                            worker, board ? *board->next : *runouts);
                 return;
             }
         }
+
+#ifdef POKER_CUDA
+        if constexpr (std::is_same_v<Real, float>) {
+            if (gpu && (node.kind == Node::Kind::Showdown || node.kind == Node::Kind::Fold)) {
+                gpu->consume(terminal(node, street, player, opponent_reach), node_util);
+                return;
+            }
+        }
+#endif
 
         if (node.kind == Node::Kind::Showdown) {
             street.showdown(player, opponent_reach, node.payoff, node_util, worker.scratch);
@@ -702,14 +845,41 @@ struct Traversal {
         if (workspaces.size() <= depth) workspaces.resize(depth + 1);
 
         auto& work = workspaces[depth];
-        const auto policy = prepare_policy(node, mode, work, reach.size(), own_reach.size());
+#ifdef POKER_CUDA
+        // The read-ahead traversal already applied every opponent action
+        // probability. We only need to add the returned child values here.
+        if (gpu && !acting) {
+            std::ranges::fill(node_util, Real{0});
+            auto& child_values = work.next_reach;
+            child_values.resize(node_util.size());
+            for (size_t action = 0; action < node.actions; action++) {
+                walk(execution.child(node, action), player, own_reach, opponent_reach, mode, update,
+                     depth + 1, child_values, worker, street, board);
+                for (size_t i = 0; i < node_util.size(); i++)
+                    node_util[i] += child_values[i];
+            }
+            return;
+        }
+#endif
+        // A best response maximises over our actions. Only the opponent's
+        // policy affects those child values, so skip our own normalisation.
+        const bool maximise = acting && mode == Mode::BestResponse;
+        work.prepare(node.actions, reach.size(), own_reach.size());
+        Policy policy{work.strategy, reach.size(), execution.offset(node, board)};
+        if (!maximise) fill_policy(node, mode, work, policy);
         work.next_reach.resize(reach.size());
 
         for (size_t action = 0; action < node.actions; action++) {
-            action_reach(reach, policy[action], work.next_reach);
-            walk(execution.child(node, action), player, acting ? work.next_reach : own_reach,
+            const auto& child = execution.child(node, action);
+            // Own reach only weights future strategy sums during training.
+            const bool propagate =
+                !acting || (mode == Mode::Train && child.kind != Node::Kind::Fold &&
+                            child.kind != Node::Kind::Showdown);
+            if (propagate) action_reach(reach, policy[action], work.next_reach);
+
+            walk(child, player, acting && propagate ? work.next_reach : own_reach,
                  acting ? opponent_reach : work.next_reach, mode, update, depth + 1,
-                 work.action_util[action], worker, street);
+                 work.action_util[action], worker, street, board);
         }
 
         finish(node, player, own_reach, mode, update, work, policy, node_util);
@@ -721,33 +891,13 @@ struct Traversal {
         }
     }
 
-    Policy prepare_policy(ExecutionNode& node, Mode mode, Workspace& work, size_t hands,
-                          size_t own_hands) {
-        const auto num_actions = node.actions;
-        work.prepare(num_actions, hands, own_hands);
-
-        // Alternating traversals use a policy twice between regret updates.
-        // Best responses read the average without overwriting the training cache.
-        Policy policy{work.strategy, hands};
-
-        if constexpr (std::is_same_v<Stored, Real>) {
-            if (mode == Mode::Train) {
-                policy.entries =
-                    std::span(storage.current_strategy).subspan(node.offset, num_actions * hands);
-
-                if (node.strategy_dirty) {
-                    compute_policy(node, storage.regret_sum, policy, work.totals);
-                    node.strategy_dirty = false;
-                }
-                return policy;
-            }
-        }
-
-        compute_policy(node, storage.strategy_sum, policy, work.totals);
-        return policy;
+    void fill_policy(const ExecutionNode& node, Mode mode, Workspace& work, Policy policy) {
+        const auto& weights = mode == Mode::Train ? storage.regret_sum : storage.strategy_sum;
+        compute_policy(node.actions, std::span(weights).subspan(policy.offset), policy,
+                       work.totals);
     }
 
-    void finish(ExecutionNode& node, Player player, const Values& own_reach, Mode mode,
+    void finish(const ExecutionNode& node, Player player, const Values& own_reach, Mode mode,
                 const Step* update, const Workspace& work, Policy policy, Values& node_util) {
         const bool acting = node.player == player;
         const auto num_actions = node.actions;
@@ -774,10 +924,8 @@ struct Traversal {
         if constexpr (std::is_same_v<Stored, Real>) {
             if (!acting || mode != Mode::Train) return;
 
-            node.strategy_dirty = true;
-
             for (size_t action = 0; action < num_actions; action++) {
-                const size_t row = node.offset + action * node_util.size();
+                const size_t row = policy.offset + action * node_util.size();
                 update_row(*update, node_util.size(), work.action_util[action].data(),
                            node_util.data(), own_reach.data(), policy[action].data(),
                            storage.regret_sum.data() + row, storage.strategy_sum.data() + row);
@@ -806,8 +954,10 @@ struct Traversal {
             }
 
             const auto actor = index_of(state.node->player);
-            state.policy = prepare_policy(*state.node, mode, state.work, state.reach[actor]->size(),
-                                          state.reach[p]->size());
+            const auto hands = state.reach[actor]->size();
+            state.work.prepare(state.node->actions, hands, state.reach[p]->size());
+            state.policy = {state.work.strategy, hands, state.node->offset};
+            fill_policy(*state.node, mode, state.work, state.policy);
         }
 
         pool.run(plan.jobs.size(), [&](size_t id, size_t ticket) {
@@ -842,12 +992,20 @@ struct Traversal {
         const auto& opp = initial()[index_of(opponent(player))];
 
         root_util.resize(own.size());
+#ifdef POKER_CUDA
+        if constexpr (std::is_same_v<Real, float>) {
+            if (gpu) gpu->begin(player, terminals(execution.nodes.front(), player, opp, 0, deals));
+        }
+#endif
         if (plan.threads == 1) {
             walk(execution.nodes.front(), player, own, opp, mode, update, 0, root_util,
                  workers.front(), deals);
         } else {
             walk_parallel(player, mode, update);
         }
+#ifdef POKER_CUDA
+        if (gpu) gpu->end();
+#endif
     }
 
     double evaluate(Player player, Mode mode) {
@@ -856,16 +1014,38 @@ struct Traversal {
         return deals.expect(root_util, player) / deals.normalizer;
     }
 
+    // Export walks physical cards, even when training shared a representative.
+    // Each mapping takes a child index back one street toward the original range.
+    struct ExportPath {
+        const plo::Runouts::Outcome& card;
+        const ExportPath* parent;
+
+        unsigned original(int player, unsigned index) const {
+            index = card.original[player][index];
+            return parent ? parent->original(player, index) : index;
+        }
+
+        CardId physical(CardId id) const {
+            id = id - suit_of(id) + card.suits[suit_of(id)];
+            return parent ? parent->physical(id) : id;
+        }
+    };
+
     void collect(const Node& node, const ExecutionNode& record, std::string history, Result& result,
-                 const GameDeals& street, const plo::Runouts::Outcome* outcome = nullptr) const {
+                 const GameDeals& street, const plo::Runouts::Branch* board = nullptr,
+                 const ExportPath* path = nullptr) const {
         if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
             if (node.kind == Node::Kind::Chance) {
-                for (size_t r = 0; r < runouts->rivers.size(); r++) {
-                    const auto& river = runouts->rivers[r];
-                    for (const auto& card : river.outcomes) {
-                        collect(node.children.front(), execution.child(record, r),
-                                history + "/river-" + card_name(card.card), result, river.deals,
-                                &card);
+                if (node.children.front().kind != Node::Kind::Decision) return;
+                const auto* next = board ? board->next.get() : runouts;
+                for (const auto& branch : next->branches) {
+                    const auto label = branch.next ? "/turn-" : "/river-";
+                    for (const auto& card : branch.outcomes) {
+                        const ExportPath child{card, path};
+                        const auto id = path ? path->physical(card.card) : card.card;
+                        collect(node.children.front(), execution.child(record, 0),
+                                history + label + card_name(id), result, branch.deals, &branch,
+                                &child);
                     }
                 }
                 return;
@@ -876,16 +1056,18 @@ struct Traversal {
         const auto p = index_of(node.player);
         Values totals(street.initial[p].size());
         Strategy s{history, node.player, node.actions, {}, Matrix(node.actions.size(), totals)};
-        compute_policy(record, storage.strategy_sum, s.probabilities, totals);
+        const auto offset = execution.offset(record, board);
+        const std::span<const Stored> sums(storage.strategy_sum);
+        compute_policy(record.actions, sums.subspan(offset), s.probabilities, totals);
 
         if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
             street.expand_strategy(s);
         }
 
-        if (outcome) {
-            s.hands.reserve(outcome->original[p].size());
-            for (auto i : outcome->original[p])
-                s.hands.push_back(deals.hands[p][i].name());
+        if (path) {
+            s.hands.reserve(street.hands[p].size());
+            for (unsigned i = 0; i < street.hands[p].size(); i++)
+                s.hands.push_back(deals.hands[p][path->original(p, i)].name());
         } else if (result.stats.canonical_board.empty()) {
             s.hands.reserve(street.hands[p].size());
             for (const auto& hand : street.hands[p])
@@ -896,26 +1078,70 @@ struct Traversal {
 
         for (size_t a = 0; a < node.actions.size(); a++)
             collect(node.children[a], execution.child(record, a), history + "/" + node.actions[a],
-                    result, street, outcome);
+                    result, street, board, path);
     }
 };
 
 template <typename Real, typename GameDeals>
 Result train_as(const Spot& spot, const SolveConfig& config, const Node& root,
                 const TraversalPlan& plan, const GameDeals& deals,
-                std::chrono::steady_clock::time_point start) {
+                std::chrono::steady_clock::time_point start, size_t overhead) {
     using Clock = std::chrono::steady_clock;
 
     std::unique_ptr<plo::Runouts> runouts;
     if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
-        if (spot.street() == Street::Turn)
+        if (spot.street() != Street::River)
             runouts = std::make_unique<plo::Runouts>(spot, deals, config);
     }
 
     ExecutionTree execution(root, deals.initial, runouts.get());
+    Result result{};
+    result.stats.threads = plan.threads;
+    result.stats.training_cells = execution.cells;
+    result.stats.training_bytes = 2 * sizeof(Real) * result.stats.training_cells;
+
+    result.stats.execution_bytes = execution.nodes.size() * sizeof(ExecutionNode);
+    const auto first = static_cast<size_t>(spot.street());
+    for (size_t i = first; i < 3; i++)
+        result.stats.street_bytes[i] = 2 * sizeof(Real) * execution.street_cells[i - first];
+
+    std::vector<IterationCount> visits;
+    if (spot.street() == Street::Flop) {
+        result.stats.legal_turns = runouts->legal_cards;
+        result.stats.turn_representatives = runouts->branches.size();
+        for (const auto& turn : runouts->branches) {
+            result.stats.legal_rivers += turn.outcomes.size() * turn.next->legal_cards;
+            result.stats.river_representatives += turn.next->branches.size();
+        }
+    } else if (runouts) {
+        result.stats.legal_rivers = runouts->legal_cards;
+        result.stats.river_representatives = runouts->branches.size();
+        visits.resize(runouts->branches.size());
+    }
+
+    for (int p : {0, 1}) {
+        result.stats.hands[p] = deals.hands[p].size();
+        result.stats.policy_rows[p] = deals.initial[p].size();
+    }
+
+    if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
+        result.stats.estimated_bytes = overhead + result.stats.training_bytes;
+        result.stats.blocker_slots = deals.slot_count();
+        if (config.suit_isomorphism && spot.street() == Street::River)
+            result.stats.canonical_board = spot.board;
+    }
+
+    if (config.estimate_only) return result;
+    if constexpr (std::is_same_v<GameDeals, plo::Deals>)
+        check_memory(result.stats.estimated_bytes, config);
+
     TrainingStorage<Real> storage(execution.cells);
     RootWorkers pool(plan.threads);
     Traversal<GameDeals, Real> tree(deals, runouts.get(), execution, storage, pool, plan);
+
+#ifdef POKER_CUDA
+    if (config.gpu_terminals) tree.gpu = std::make_unique<plo::TerminalBatch>(result.stats);
+#endif
 
     // Float training gets a second set of typed workspaces, but the same
     // tree and pool. A double solve can reuse its training workspaces.
@@ -928,30 +1154,7 @@ Result train_as(const Spot& spot, const SolveConfig& config, const Node& root,
             return separate.emplace(deals, runouts.get(), execution, storage, pool, plan);
     }();
 
-    Result result{};
-    result.stats.threads = tree.pool.size();
-    result.stats.training_cells = storage.regret_sum.size();
-    result.stats.training_bytes = 3 * sizeof(Real) * result.stats.training_cells;
-
     std::mt19937 generator(config.seed);
-    std::vector<IterationCount> visits;
-    if (tree.runouts) {
-        result.stats.legal_rivers = tree.runouts->legal_cards;
-        result.stats.river_representatives = tree.runouts->rivers.size();
-        visits.resize(tree.runouts->rivers.size());
-    }
-
-    for (int p : {0, 1}) {
-        result.stats.hands[p] = tree.deals.hands[p].size();
-        result.stats.policy_rows[p] = tree.deals.initial[p].size();
-    }
-
-    if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
-        result.stats.blocker_slots = tree.deals.slot_count();
-        if (config.suit_isomorphism && spot.street() != Street::Turn)
-            result.stats.canonical_board = spot.board;
-    }
-
     const auto training_start = Clock::now();
     const bool monitor = config.target_exploitability.has_value() || config.on_progress;
 
@@ -1007,11 +1210,11 @@ Result train_as(const Spot& spot, const SolveConfig& config, const Node& root,
 template <typename GameDeals>
 Result train(const Spot& spot, const SolveConfig& config, const Node& root,
              const TraversalPlan& plan, const GameDeals& deals,
-             std::chrono::steady_clock::time_point start) {
+             std::chrono::steady_clock::time_point start, size_t overhead = 0) {
     if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
-        if (config.fp32) return train_as<float>(spot, config, root, plan, deals, start);
+        if (config.fp32) return train_as<float>(spot, config, root, plan, deals, start, overhead);
     }
-    return train_as<double>(spot, config, root, plan, deals, start);
+    return train_as<double>(spot, config, root, plan, deals, start, overhead);
 }
 
 }  // namespace
@@ -1040,6 +1243,16 @@ struct Batch {
 
 Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& mapping,
                  Batch* batch) {
+    if (config.gpu_terminals) {
+#ifndef POKER_CUDA
+        throw std::invalid_argument(
+            "GPU terminals require bazel build --config=cuda //poker:river");
+#endif
+        if (!config.fp32 || config.threads != 1 || config.sparse_reach || spot.game == Game::NLH)
+            throw std::invalid_argument(
+                "GPU terminals require Omaha FP32, one CPU thread and dense reach");
+    }
+
     if (config.fp32 && spot.game == Game::NLH)
         throw std::invalid_argument("FP32 training is available for Omaha only");
 
@@ -1071,14 +1284,18 @@ Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& 
     if (config.sample_rivers && spot.street() != Street::Turn)
         throw std::invalid_argument("River sampling requires a four-card Omaha board");
 
-    if (spot.street() == Street::Turn) {
+    if (spot.street() != Street::River) {
         if (spot.pot + 2LL * spot.stack > std::numeric_limits<Chips>::max())
-            throw std::invalid_argument("Turn pot and stacks exceed the chip limit");
+            throw std::invalid_argument("Pot and stacks exceed the chip limit");
 
-        for (int percent : spot.river_bet_percent) {
-            if (percent <= 0 || percent > 100)
-                throw std::invalid_argument("Expected a river bet percentage from 1 to 100");
-        }
+        auto validate = [](const auto& sizes) {
+            for (int percent : sizes) {
+                if (percent <= 0 || percent > 100)
+                    throw std::invalid_argument("Expected a bet percentage from 1 to 100");
+            }
+        };
+        if (spot.street() == Street::Flop) validate(spot.turn_bet_percent);
+        validate(spot.river_bet_percent);
     }
 
     std::set<Chips> seen;
@@ -1108,9 +1325,10 @@ Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& 
         return train(spot, config, root, plan, Deals(spot, config), start);
     }
 
-    auto ranges = prepare_ranges(spot, config, root, plan);
-    if (!config.suit_isomorphism || spot.street() == Street::Turn)
-        return train(spot, config, root, plan, plo::Deals(spot, config, std::move(ranges)), start);
+    auto [ranges, overhead] = prepare_ranges(spot, config, root, plan);
+    if (!config.suit_isomorphism || spot.street() != Street::River)
+        return train(spot, config, root, plan, plo::Deals(spot, config, std::move(ranges)), start,
+                     overhead);
 
     Spot canonical = spot;
     canonical.board = mapping.canonicalise(spot.board, ranges, config.collect_strategies);
@@ -1143,7 +1361,7 @@ Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& 
                 mapping.columns[p].push_back(hand.mask());
         }
     }
-    return train(canonical, config, root, plan, deals, start);
+    return train(canonical, config, root, plan, deals, start, overhead);
 }
 
 }  // namespace

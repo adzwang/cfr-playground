@@ -1,3 +1,5 @@
+// Test Omaha turn actions, river probabilities, sampling, precision and parallel traversal.
+
 #include "omaha.hpp"
 
 #include <gtest/gtest.h>
@@ -244,7 +246,9 @@ TEST(Turn, FloatTrainingUsesHalfTheStorageAndDoubleEvaluation) {
         const auto serial = solve(spot, config);
         EXPECT_EQ(baseline.stats.training_cells, serial.stats.training_cells);
         EXPECT_GT(serial.stats.training_bytes, 0u);
-        EXPECT_EQ(baseline.stats.training_bytes, 2 * serial.stats.training_bytes);
+        EXPECT_EQ(serial.stats.training_bytes, 2 * sizeof(float) * serial.stats.training_cells);
+        EXPECT_EQ(baseline.stats.training_bytes,
+                  2 * sizeof(double) * baseline.stats.training_cells);
 
         config.threads = 3;
         const auto parallel = solve(spot, config);

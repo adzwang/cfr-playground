@@ -4,3 +4,6 @@ bazel_dep(name = "rules_cc", version = "0.2.31")
 bazel_dep(name = "rules_shell", version = "0.10.0")
 
 bazel_dep(name = "googletest", version = "1.17.0.bcr.2", dev_dependency = True)
+
+cuda_repository = use_repo_rule("//tools:cuda.bzl", "cuda_repository")
+cuda_repository(name = "local_cuda")

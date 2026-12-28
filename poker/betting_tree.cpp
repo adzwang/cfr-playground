@@ -1,3 +1,5 @@
+// Build legal betting sequences for each street, carrying commitments, pot limits and stacks forward.
+
 #include "betting_tree.hpp"
 #include "omaha.hpp"
 #include "omaha_turn.hpp"
@@ -57,12 +59,15 @@ struct Round {
     Chips pot;
     Chips stack;
     std::span<const Chips> bets;
+    size_t& remaining_rivers;  // Shared construction budget for all turn histories.
 
-    std::vector<Chips> river_sizes(Chips new_pot, Chips remaining) const {
-        if (spot.river_bet_percent.empty()) return standard_bets(new_pot, remaining, spot.game);
+    std::vector<Chips> next_sizes(Chips new_pot, Chips remaining) const {
+        const auto& percentages =
+            street == Street::Flop ? spot.turn_bet_percent : spot.river_bet_percent;
+        if (percentages.empty()) return standard_bets(new_pot, remaining, spot.game);
 
         std::vector<Chips> sizes;
-        for (int percent : spot.river_bet_percent) {
+        for (int percent : percentages) {
             const Chips target = std::max(1LL, (1LL * new_pot * percent + 50) / 100);
             const auto bet = std::min(target, remaining);
             if (!std::ranges::contains(sizes, bet)) sizes.push_back(bet);
@@ -76,15 +81,23 @@ struct Round {
 
         Node chance(Node::Kind::Chance, stake);
         if (matched == stack) {
-            chance.children.emplace_back(Node::Kind::Showdown, stake);
+            // An all-in on the flop still needs two public cards for showdown.
+            if (street == Street::Flop) {
+                chance.children.emplace_back(Node::Kind::Chance, stake);
+                chance.children.front().children.emplace_back(Node::Kind::Showdown, stake);
+            } else {
+                chance.children.emplace_back(Node::Kind::Showdown, stake);
+            }
         } else {
             // Both players have paid the same amount. Reset commitments
-            // and build one public betting template for every river card.
+            // and build one betting template shared by all possible next cards.
             const Chips new_pot = pot + 2 * matched;
             const Chips remaining = stack - matched;
-            const auto sizes = river_sizes(new_pot, remaining);
-            const Round river{spot, Street::River, new_pot, remaining, sizes};
-            chance.children.push_back(river.open(OOP));
+            const auto sizes = next_sizes(new_pot, remaining);
+            const auto next = street == Street::Flop ? Street::Turn : Street::River;
+            const Round round{spot, next, new_pot, remaining, sizes, remaining_rivers};
+            round.check_budget();
+            chance.children.push_back(round.open(OOP));
         }
         return chance;
     }
@@ -96,7 +109,7 @@ struct Round {
         std::set<Chips> targets{maximum};
 
         // On the river only IP facing an opening lead uses the full menu.
-        // On the turn either seat can use it again after every full raise.
+        // Before the river either seat can use it again after every full raise.
         if (street == Street::River && (player != IP || committed != 0)) {
             return targets;
         }
@@ -125,13 +138,15 @@ struct Round {
     // A one-chip opening can generate a long chain of clicks and millions of
     // branches before the solver's full memory estimate sees the built tree.
     // Count non-all-in calls iteratively first. Both seats have the same tree.
-    void check_turn_budget(size_t budget_mib) const {
-        // Even the smallest river has two opening decisions and two responses,
-        // each with at least two actions. Use the same 48 copies as prepare_ranges.
-        constexpr size_t bytes_per_pair = 2 * plo::Runouts::max_rivers * 8 * sizeof(ExecutionNode);
-        constexpr size_t mib = 1024 * 1024;
-        const size_t budget = std::min(budget_mib, std::numeric_limits<size_t>::max() / mib) * mib;
-        size_t remaining = budget / bytes_per_pair;
+    void check_budget() const {
+        if (street == Street::River) return;
+
+        // A flop continuation has at least the check-through on the turn.
+        // Bound it locally, then charge the actual turns to the shared budget.
+        size_t available = remaining_rivers;
+        if (!available) throw std::invalid_argument("Betting tree exceeds the Omaha memory budget");
+        available--;  // Both players check.
+
         std::vector<std::pair<Chips, Chips>> pending;
 
         for (Chips bet : bets) {
@@ -142,17 +157,18 @@ struct Round {
             auto [committed, bet] = pending.back();
             pending.pop_back();
 
-            if (remaining == 0) {
+            if (available < 2) {
                 throw std::invalid_argument(
-                    "Turn raises exceed the Omaha memory budget. Use larger openings, "
+                    "Raises exceed the Omaha memory budget. Use larger openings, "
                     "fewer raise sizes or adjust --memory-mib.");
             }
-            remaining--;
+            available -= 2;  // Either seat could have opened.
 
             for (Chips target : raise_targets(IP, committed, bet)) {
                 if (target < stack) pending.emplace_back(bet, target);
             }
         }
+        if (street == Street::Turn) remaining_rivers = available;
     }
 
     Node facing(Player player, Chips committed, Chips bet) const {
@@ -199,15 +215,21 @@ struct Round {
 }  // namespace
 
 Node build(const Spot& spot, const SolveConfig& config) {
-    Round first{spot, spot.street(), spot.pot, spot.stack, spot.bets};
+    // Charge at least one copy of a minimal river template per history.
+    // Cards share its instructions. Actual CFR rows are checked after grouping.
+    constexpr size_t mib = 1024 * 1024;
+    const auto limit = std::min(config.omaha_memory_mib, std::numeric_limits<size_t>::max() / mib);
+    constexpr size_t minimum = 9 * (sizeof(Node) + sizeof(ExecutionNode)) + 8 * sizeof(std::string);
+    size_t remaining_rivers = limit * mib / minimum;
+    Round first{spot, spot.street(), spot.pot, spot.stack, spot.bets, remaining_rivers};
     std::vector<Chips> openings;
 
-    if (first.street == Street::Turn) {
+    if (first.street != Street::River) {
         if (first.bets.empty()) {
             openings = standard_bets(spot.pot, spot.stack, spot.game);
             first.bets = openings;
         }
-        first.check_turn_budget(config.omaha_memory_mib);
+        first.check_budget();
     }
 
     return first.open(Player::OOP);

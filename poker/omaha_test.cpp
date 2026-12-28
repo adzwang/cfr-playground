@@ -1,3 +1,5 @@
+// Test Omaha ranking, range syntax, blockers, suit symmetry and river solving across hole counts.
+
 #include "omaha.hpp"
 
 #include <gtest/gtest.h>

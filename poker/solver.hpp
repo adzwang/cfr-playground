@@ -1,3 +1,5 @@
+// Define the public solver API for spots, training options, progress, strategies and results.
+
 #pragma once
 
 #include <array>
@@ -21,7 +23,7 @@ using IterationCount = int;
 inline constexpr int ALL_IN_THRESHOLD_PERCENT = 95;
 static_assert(ALL_IN_THRESHOLD_PERCENT > 0 && ALL_IN_THRESHOLD_PERCENT <= 100);
 
-enum class Street { Turn, River };
+enum class Street { Flop, Turn, River };
 enum class Player { OOP, IP };
 enum class Game { NLH, PLO4, PLO5, PLO6 };
 
@@ -46,15 +48,15 @@ Range parse_range(std::string_view board, std::string_view range);
 // Standard opening sizes, rounded to whole chips, up to the legal maximum.
 std::vector<Chips> standard_bets(Chips pot, Chips stack, Game game = Game::NLH);
 
-// Inputs at the start of a betting round. Four public cards select an Omaha turn.
+// Inputs at the start of a betting round. Omaha accepts three to five board cards.
 struct Spot {
     std::string board;                  // E.g. "2c4d6h8s" or "2c4d6h8sTc"
     std::array<std::string, 2> ranges;  // Out of position (OOP), then in position (IP)
     Chips pot;                          // Chips already in the middle
     Chips stack;                        // Effective stack remaining per player
-    std::vector<Chips> bets = {};  // Opening bets in chips. Empty selects standard on the turn.
+    std::vector<Chips> bets = {};       // Chips. Empty selects standard before the river.
 
-    // Both seats at every turn raise, IP facing a lead on the river.
+    // Both seats at every flop or turn raise, IP facing a lead on the river.
     // 2.0 means click (minimum raise). Larger multiples scale the opposing
     // player's total this street. The legal maximum is always offered.
     std::vector<double> ip_raise_to = {2.0, 2.5, 3.0, 4.0};
@@ -64,7 +66,11 @@ struct Spot {
     // the standard menu. The first street still uses absolute chip amounts.
     std::vector<int> river_bet_percent = {100};
 
+    // Applied after a flop call or check-through, as percentages of the new pot.
+    std::vector<int> turn_bet_percent = {100};
+
     Street street() const {
+        if (game != Game::NLH && board.size() == 6) return Street::Flop;
         return game != Game::NLH && board.size() == 8 ? Street::Turn : Street::River;
     }
 };
@@ -98,13 +104,15 @@ struct SolveConfig {
     bool linear_averaging = false;
     bool collect_strategies = true;
     std::function<void(const Progress&)> on_progress;
-    size_t threads = 1;              // Includes the caller. Turn solves can split after a check.
+    size_t threads = 1;              // Includes the caller. Flop and turn can split after a check.
     bool suit_isomorphism = false;   // PLO only, canonicalise suits and group equivalent hands
     bool sparse_reach = false;       // PLO terminal shortcut for very few live opponent hands
     size_t omaha_memory_mib = 2048;  // Budget for the estimated dense solve size
-    bool sample_rivers = false;      // One public river orbit per training iteration
+    bool sample_rivers = false;      // Turn only, one river orbit per iteration
     std::uint32_t seed = 1;
-    bool fp32 = false;  // Omaha training only. Evaluate and export in double precision.
+    bool fp32 = false;           // Omaha training only. Evaluate and export in double precision.
+    bool gpu_terminals = false;  // CUDA batches of Omaha folds and showdowns during FP32 training
+    bool estimate_only = false;  // Return sizing stats without allocating CFR arrays or training.
 };
 
 struct SolveStats {
@@ -112,13 +120,21 @@ struct SolveStats {
     std::array<size_t, 2> hands{};
     std::array<size_t, 2> policy_rows{};  // Private hands after any suit grouping
     size_t blocker_slots = 0;
+    size_t gpu_batches = 0;
+    size_t gpu_folds = 0;
+    size_t gpu_showdowns = 0;
     double iteration_seconds = 0;  // Training loop including best-response checkpoints
     std::string canonical_board;   // Canonical board for river-only Omaha solves
-    size_t legal_rivers = 0;       // River cards possible for at least one deal
+    size_t legal_turns = 0;
+    size_t turn_representatives = 0;
+    size_t legal_rivers = 0;  // From a flop, counts ordered (turn, river) pairs
     size_t river_representatives = 0;
-    size_t training_cells = 0;  // Entries per persistent training array
-    size_t training_bytes = 0;  // All three persistent arrays
-    bool reused = false;        // An earlier spot in this batch supplied the solution
+    size_t training_cells = 0;             // Entries per persistent training array
+    size_t training_bytes = 0;             // Regret and cumulative strategy arrays
+    std::array<size_t, 3> street_bytes{};  // Training bytes on flop, turn and river
+    size_t execution_bytes = 0;            // Flat betting instructions
+    size_t estimated_bytes = 0;            // Omaha host estimate, excludes CUDA staging and VRAM
+    bool reused = false;                   // An earlier spot in this batch supplied the solution
 };
 
 struct Result {

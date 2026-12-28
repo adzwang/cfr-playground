@@ -1,3 +1,5 @@
+// Define the labelled betting tree and the compact child indices used during traversal.
+
 #pragma once
 
 #include "solver.hpp"
@@ -7,7 +9,7 @@
 namespace river::betting {
 
 // Decisions carry their action names for export. Every chance node stores
-// one river template regardless of the number of distinct runouts.
+// one next-street template regardless of the number of distinct runouts.
 struct Node {
     enum class Kind : std::uint8_t { Decision, Chance, Showdown, Fold };
 
@@ -27,10 +29,9 @@ struct Node {
     }
 };
 
-// Only the first street and its river templates retain vectors and labels.
+// Only the first street and its continuation templates retain vectors and labels.
 // A compact index identifies a contiguous block of child records. The
-// records are never resized after construction, and each worker owns its
-// own subtree's mutable policy cache flags.
+// execution tree is read-only once built.
 struct ExecutionNode {
     size_t first_child = 0;
     size_t actions = 0;
@@ -41,7 +42,6 @@ struct ExecutionNode {
     };
     Player player;
     Node::Kind kind;
-    bool strategy_dirty = true;
 };
 
 Node build(const Spot& spot, const SolveConfig& config);

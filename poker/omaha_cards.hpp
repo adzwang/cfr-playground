@@ -1,3 +1,5 @@
+// Declare the Omaha board evaluator and the combination counter used in range expansion.
+
 #pragma once
 
 #include "omaha.hpp"

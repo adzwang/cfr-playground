@@ -1,3 +1,5 @@
+// Compare Hold'em showdown sweeps against explicit enumeration of disjoint hand pairs.
+
 #include "showdown.hpp"
 
 #include <gtest/gtest.h>

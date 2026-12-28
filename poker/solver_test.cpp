@@ -1,3 +1,5 @@
+// Check Hold'em range parsing, betting rules, training and reported strategy and value consistency.
+
 #include "solver.hpp"
 #include "card.hpp"
 

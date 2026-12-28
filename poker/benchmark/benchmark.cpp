@@ -1,3 +1,5 @@
+// Measure Hold'em solver throughput and time to a target exploitability across CFR variants.
+
 #include "poker/solver.hpp"
 
 #include <algorithm>

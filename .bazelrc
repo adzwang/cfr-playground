@@ -4,3 +4,6 @@ build -c opt
 
 # Opt in on AVX2 hosts. Preserve the scalar arithmetic order in the solver.
 build:avx2 --per_file_copt=poker/solver[.]cpp@-mavx2,-ffp-contract=off
+
+# Resolve local CUDA dependencies only when requested.
+build:cuda --define=poker_cuda=true

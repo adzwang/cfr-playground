@@ -1,3 +1,5 @@
+// Compare CPU and CUDA fold and showdown values and time batches on one Omaha board.
+
 #include "device.hpp"
 #include "poker/omaha.hpp"
 

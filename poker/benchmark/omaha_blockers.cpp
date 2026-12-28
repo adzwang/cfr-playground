@@ -1,3 +1,5 @@
+// Time Omaha blocker sweeps and collect hardware counters when Linux permits access.
+
 #include "poker/omaha.hpp"
 
 #include <algorithm>

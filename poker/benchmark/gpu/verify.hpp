@@ -1,3 +1,5 @@
+// Replay the CUDA benchmark's turn updates on the CPU to check every strategy sum.
+
 #pragma once
 
 #include "game.hpp"
@@ -29,7 +31,7 @@ class Reference {
         Row values(reach[hero].size());
 
         if (node->kind == Node::Kind::Chance) {
-            for (size_t r = 0; r < tree.runouts.rivers.size(); r++) {
+            for (size_t r = 0; r < tree.runouts.branches.size(); r++) {
                 auto child = walk(first + r, hero, reach);
                 for (size_t h = 0; h < values.size(); h++)
                     values[h] += child[h] * probability;
@@ -92,7 +94,7 @@ class Reference {
 public:
     explicit Reference(const GameTree& tree)
         : tree(tree),
-          boards(tree.runouts.rivers.size() + 1),
+          boards(tree.runouts.branches.size() + 1),
           regrets(tree.nodes.size() * tree.width),
           sums(regrets.size()),
           probability(1.f / (48 - 2 * tree.turn.hands[0].front().count)) {

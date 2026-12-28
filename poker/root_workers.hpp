@@ -1,3 +1,5 @@
+// Run independent betting subtrees on a persistent pool and join them before updating shared decisions.
+
 #pragma once
 
 #include <atomic>

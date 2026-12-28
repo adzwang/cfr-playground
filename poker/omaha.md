@@ -1,7 +1,7 @@
 # Heads-up PLO4, PLO5 and PLO6
 
-For four-card boards, see [solving from the turn](turn.md). The same range
-syntax works on either street. The examples below start on the river.
+See [flop solving](flop.md) for three-card boards and [turn solving](turn.md)
+for four-card boards. All streets use the same range syntax. The examples below start on the river.
 
 Run these from the repository root. The built-in example gives OOP queens
 against equally weighted aces and jacks on `2c2d6h8sTc`. Each game has the
@@ -128,7 +128,7 @@ for CFR+, CFR, DCFR, averaging and stopping criteria.
 
 ## Betting tree
 
-This section covers the river. On the [turn](turn.md#turn), both seats
+This section covers the river. On the [flop](flop.md) and [turn](turn.md#turn), both seats
 can use the full raise menu throughout the betting round.
 
 Both players can check or open for 1/4, 1/3, 1/2, 2/3, 3/4 or the full pot.
@@ -189,7 +189,8 @@ For K hole cards, a showdown after sorting costs O(2^K × (N + M)) for
 ranges of size N and M. The solver stores dense strategy and regret rows
 per decision. Broad PLO5 and PLO6 ranges can require many GiB. Before
 allocating these rows, it checks an estimated budget of 2048 MiB. This is
-a sizing estimate, not a hard process limit. Adjust it with `--memory-mib=N`.
+an estimate of process memory. Use [`--estimate`](flop.md#estimate-memory-before-training)
+to see the breakdown or adjust the budget with `--memory-mib=N`.
 Narrow the ranges or reduce the action menu to save memory. `--summary`
 also skips the output tables.
 
@@ -224,8 +225,8 @@ bazel run //poker:river -- --game=plo6 AcKc8c7c2c 'rundown&ss' 'rundown&ts' \
   additions and can change later CFR updates. The default uses dense sweeps.
 * Training uses double precision by default. On both streets, `--fp32`
   (`SolveConfig::fp32`) uses floats for regret matching, reaches, blocker
-  sums, chance weighting and updates. This halves the three persistent
-  training arrays from 24 to 12 bytes per action and hand. The tree, cards
+  sums, chance weighting and updates. This halves the two persistent
+  training arrays from 16 to 8 bytes per action and hand. The tree, cards
   and indices still take space, and evaluation needs its own scratch buffers.
 * The solver normalizes the accumulated strategy in double precision for
   export, EV and best responses in both modes. `--full-precision` prints 17

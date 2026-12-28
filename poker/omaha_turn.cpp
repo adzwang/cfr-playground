@@ -1,3 +1,5 @@
+// Build legal turn and river branches, reusing blocker indices and grouping equivalent runouts.
+
 #include "omaha_turn.hpp"
 #include "omaha_cards.hpp"
 #include "omaha_symmetry.hpp"
@@ -8,25 +10,28 @@
 
 namespace river::plo {
 
-size_t Runouts::estimate_bytes(size_t hands, size_t threads) {
+size_t Runouts::estimate_bytes(size_t hands, size_t threads, Street street) {
     // Per card: ranked hands, blocker rows, initial reaches, group mappings,
     // parent indices, chance weights and the original output indices.
     constexpr size_t per_hand =
         sizeof(Hand) + sizeof(Deals::Row) + 2 * sizeof(double) + 4 * sizeof(unsigned);
-    const size_t cards = max_rivers * (sizeof(River) + sizeof(Outcome) + hands * per_hand);
-    return cards + threads * 2 * hands * sizeof(double);
+    const size_t boards = street == Street::Flop ? max_turns * (1 + max_rivers) : max_rivers;
+    const size_t cards = boards * (sizeof(Branch) + sizeof(Outcome) + hands * per_hand);
+    const size_t levels = street == Street::Flop ? 2 : 1;
+    return cards + levels * threads * 2 * hands * sizeof(double);
 }
 
-bool Runouts::rank_river(const Spot& spot, const Deals& turn, CardId card, Deals& river) {
-    Board board(spot.board + card_name(card));
+bool Runouts::deal(const std::string& board, const Deals& parent, CardId card, Deals& child) {
+    const bool showdown = board.size() == 10;
+    Board evaluator(board);
 
-    river.sparse = turn.sparse;
-    river.slots = turn.slots;
-    river.long_rows = turn.long_rows;
+    child.sparse = parent.sparse;
+    child.slots = parent.slots;
+    child.long_rows = parent.long_rows;
 
     for (int p : {0, 1}) {
-        const auto& source = turn.blockers[p];
-        auto& table = river.blockers[p];
+        const auto& source = parent.blockers[p];
+        auto& table = child.blockers[p];
         table.ids = source.ids;
 
         std::vector<unsigned> order;
@@ -36,73 +41,81 @@ bool Runouts::rank_river(const Spot& spot, const Deals& turn, CardId card, Deals
         for (unsigned i = 0; i < source.rows.size(); i++) {
             if (source.rows[i].mask & (1ULL << card)) continue;
 
-            ranks[i] = board.evaluate(turn.hands[p][i]);
+            if (showdown) ranks[i] = evaluator.evaluate(parent.hands[p][i]);
             order.push_back(i);
         }
 
         if (order.empty()) return false;
 
-        std::ranges::sort(order, [&](unsigned a, unsigned b) {
-            if (ranks[a] != ranks[b]) return ranks[a] < ranks[b];
-            return a < b;
-        });
+        if (showdown)
+            std::ranges::sort(order, [&](unsigned a, unsigned b) {
+                if (ranks[a] != ranks[b]) return ranks[a] < ranks[b];
+                return a < b;
+            });
 
         table.rows.reserve(order.size());
-        river.hands[p].reserve(order.size());
+        child.hands[p].reserve(order.size());
 
         for (auto i : order) {
             table.rows.push_back(source.rows[i]);
             table.rows.back().rank = ranks[i];
-            river.hands[p].push_back(turn.hands[p][i]);
-            river.hands[p].back().rank = ranks[i];
+            child.hands[p].push_back(parent.hands[p][i]);
+            child.hands[p].back().rank = ranks[i];
         }
     }
 
     // A combo may lose its last legal opponent when this card is dealt.
-    return river.remove_dead_hands();
+    return child.remove_dead_hands();
 }
 
-Runouts::Runouts(const Spot& spot, const Deals& turn, const SolveConfig& config) {
+Runouts::Runouts(const Spot& spot, const Deals& parent, const SolveConfig& config)
+    : Runouts(spot.game, spot.board, parent, config.collect_strategies,
+              config.suit_isomorphism ? stabiliser(spot.board, parent.hands)
+                                      : std::vector<SuitPermutation>{}) {}
+
+Runouts::Runouts(Game game, const std::string& board, const Deals& source, bool export_hands,
+                 std::span<const SuitPermutation> symmetries) {
     std::array<std::vector<double>, 2> chance_weight;
-    const int denominator = deck_size - 4 - 2 * hole_count(spot.game);
+    const int denominator = deck_size - static_cast<int>(board.size() / 2) - 2 * hole_count(game);
     std::array<std::unordered_map<std::uint64_t, unsigned>, 2> indices;
 
     for (int p : {0, 1}) {
-        const auto& group = turn.groups[p].group_of;
-        indices[p].reserve(turn.hands[p].size());
-        chance_weight[p].resize(turn.initial[p].size());
+        const auto& group = source.groups[p].group_of;
+        indices[p].reserve(source.hands[p].size());
+        chance_weight[p].resize(source.initial[p].size());
 
-        for (unsigned i = 0; i < turn.hands[p].size(); i++) {
-            indices[p].emplace(turn.hands[p][i].mask(), i);
+        for (unsigned i = 0; i < source.hands[p].size(); i++) {
+            indices[p].emplace(source.hands[p][i].mask(), i);
             chance_weight[p][group.empty() ? i : group[i]]++;
         }
 
-        // Each disjoint private deal has exactly denominator possible rivers.
-        // Average equivalent hero hands back into their single turn row.
+        // Each disjoint private deal has exactly denominator possible next cards.
+        // Average equivalent hero hands back into their single parent row.
         for (auto& size : chance_weight[p])
             size = 1.0 / (denominator * size);
     }
 
-    std::vector<SuitPermutation> symmetries;
-    if (config.suit_isomorphism) symmetries = stabiliser(spot.board, turn.hands);
-
-    auto seen = Board(spot.board).used;
+    auto seen = Board(board).used;
+    branches.reserve(deck_size - board.size() / 2);
     for (CardId card = 0; card < deck_size; card++) {
         if (seen & (1ULL << card)) continue;
 
         Deals ranked;
-        if (!rank_river(spot, turn, card, ranked)) continue;
+        const auto next_board = board + card_name(card);
+        if (!deal(next_board, source, card, ranked)) continue;
 
-        auto& river = rivers.emplace_back(std::move(ranked));
+        auto& branch = branches.emplace_back(std::move(ranked));
 
-        // Only the subgroup that fixes this river can also share private
-        // policies inside its subtree. A new symmetry of the five-card board
-        // alone may be broken by turn actions.
+        // Preserve the entire public history. Recomputing symmetries from
+        // an unordered board could now exchange a flop card with the turn.
         std::vector<SuitPermutation> fixed;
         for (const auto& suits : symmetries) {
             if (suits[suit_of(card)] == suit_of(card)) fixed.push_back(suits);
         }
-        river.deals.group_suits(fixed);
+        branch.deals.group_suits(fixed);
+        if (next_board.size() == 8) {
+            branch.next.reset(new Runouts(game, next_board, branch.deals, export_hands, fixed));
+        }
 
         auto include = [&](const SuitPermutation& suits) {
             const auto other = card - suit_of(card) + suits[suit_of(card)];
@@ -110,14 +123,14 @@ Runouts::Runouts(const Spot& spot, const Deals& turn, const SolveConfig& config)
             seen |= 1ULL << other;
             legal_cards++;
 
-            Outcome outcome{other, {}};
-            if (config.collect_strategies) {
+            Outcome outcome{other, suits, {}};
+            if (export_hands) {
                 for (int p : {0, 1}) {
-                    for (const auto& hand : river.deals.hands[p])
+                    for (const auto& hand : branch.deals.hands[p])
                         outcome.original[p].push_back(indices[p].at(permute(hand.mask(), suits)));
                 }
             }
-            river.outcomes.push_back(std::move(outcome));
+            branch.outcomes.push_back(std::move(outcome));
         };
 
         include(identity);
@@ -125,28 +138,28 @@ Runouts::Runouts(const Spot& spot, const Deals& turn, const SolveConfig& config)
             include(suits);
 
         for (int p : {0, 1}) {
-            const auto& parent_group = turn.groups[p].group_of;
-            const auto& child_group = river.deals.groups[p].group_of;
-            auto& parent = river.parent[p];
-            auto& probability = river.probability[p];
-            parent.resize(river.deals.initial[p].size());
+            const auto& parent_group = source.groups[p].group_of;
+            const auto& child_group = branch.deals.groups[p].group_of;
+            auto& parent = branch.parent[p];
+            auto& probability = branch.probability[p];
+            parent.resize(branch.deals.initial[p].size());
             probability.resize(parent.size());
 
-            // Each child group belongs to one turn group. Count every
-            // surviving physical combo, even if some siblings block this river.
-            for (unsigned i = 0; i < river.deals.hands[p].size(); i++) {
-                const auto index = indices[p].at(river.deals.hands[p][i].mask());
+            // Each child group belongs to one parent group. Count every
+            // surviving physical combo, even if some siblings block this branch.
+            for (unsigned i = 0; i < branch.deals.hands[p].size(); i++) {
+                const auto index = indices[p].at(branch.deals.hands[p][i].mask());
                 const auto child = child_group.empty() ? i : child_group[i];
                 parent[child] = parent_group.empty() ? index : parent_group[index];
                 probability[child]++;
             }
 
             for (size_t i = 0; i < parent.size(); i++)
-                probability[i] *= river.outcomes.size() * chance_weight[p][parent[i]];
+                probability[i] *= branch.outcomes.size() * chance_weight[p][parent[i]];
         }
     }
 
-    if (rivers.empty()) throw std::invalid_argument("No legal river cards");
+    if (branches.empty()) throw std::invalid_argument("No legal public cards");
 }
 
 }  // namespace river::plo

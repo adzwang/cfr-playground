@@ -1,3 +1,5 @@
+// Define Omaha hands, weighted ranges, suit mappings and per-board terminal evaluation.
+
 #pragma once
 
 #include "solver.hpp"
@@ -98,9 +100,10 @@ private:
     };
 
     friend class Runouts;
+    friend struct TerminalPlan;
 
     // River views change row order and ranks. They all share the immutable
-    // subset ID arrays built for the turn.
+    // subset ID arrays built for the starting street.
     Deals() = default;
     bool remove_dead_hands();
     struct Blockers {

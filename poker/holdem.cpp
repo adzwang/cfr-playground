@@ -1,3 +1,5 @@
+// Rank Hold'em hands and expand weighted range expressions into sorted, board-compatible combos.
+
 #include "solver.hpp"
 
 #include <algorithm>

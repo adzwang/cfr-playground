@@ -1,0 +1,64 @@
+using namespace river::plo;
+
+// Short lists need only a single thread. Longer ones use a warp and
+// carry the previous 32 entries' total into the next chunk.
+extern "C" __global__ void scan(const Job* jobs, const float* reaches, float* sums) {
+    const Job& job = jobs[blockIdx.y];
+    const int id = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const float* reach = reaches + job.reach;
+    float* prefix = sums + job.prefix;
+
+    for (int i = id; i < job.short_lists; i += stride) {
+        const Segment list = job.segments[i];
+        float sum = 0;
+        for (int j = list.begin; j < list.end; ++j) {
+            sum += reach[job.columns[j]];
+            prefix[j] = sum;
+        }
+    }
+
+    const int lane = id % 32;
+    for (int i = job.short_lists + id / 32; i < job.lists; i += stride / 32) {
+        const Segment list = job.segments[i];
+        float carry = 0;
+        for (int base = list.begin; base < list.end; base += 32) {
+            const int j = base + lane;
+            float x = j < list.end ? reach[job.columns[j]] : 0;
+            for (int delta = 1; delta < 32; delta *= 2) {
+                const float previous = __shfl_up_sync(0xffffffff, x, delta);
+                if (lane >= delta) x += previous;
+            }
+            x += carry;
+            if (j < list.end) prefix[j] = x;
+            carry = __shfl_sync(0xffffffff, x, 31);
+        }
+    }
+}
+
+__device__ float mass(const float* sums, int index) {
+    if (index == 0) return 0;
+    return index < 0 ? -sums[-index - 1] : sums[index - 1];
+}
+
+extern "C" __global__ void evaluate(const Job* jobs, const float* sums, float* values) {
+    const Job& job = jobs[blockIdx.y];
+    const float* prefix = sums + job.prefix;
+    const int id = blockIdx.x * blockDim.x + threadIdx.x;
+
+    for (int i = id; i < job.hands; i += gridDim.x * blockDim.x) {
+        float value = 0;
+        for (int k = job.offsets[i]; k < job.offsets[i + 1]; ++k) {
+            const Query q = job.queries[k];
+            const float total = mass(prefix, q.total);
+            if (job.showdown) {
+                // A tie contributes zero. Only strictly stronger hands beat us.
+                const float losses = total - mass(prefix, q.weaker_or_tied);
+                value += mass(prefix, q.weaker) - losses;
+            } else {
+                value += total;
+            }
+        }
+        values[job.values + i] = job.payoff * (job.showdown ? value : fmaxf(0.0f, value));
+    }
+}

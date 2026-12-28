@@ -1,28 +1,33 @@
+// Map hand reaches down the public card tree and chance-weighted values back to the parent.
+
 #pragma once
 
 #include "omaha.hpp"
 
 namespace river::plo {
 
-// Built once per turn. Every betting history shares ranks and card removal,
-// while each history has its own river strategies and regrets.
+// Each level deals one public card. Betting histories share this card tree,
+// while their strategy and regret rows remain independent.
 class Runouts {
 public:
     struct Outcome {
         CardId card;
-        // For strategy export only. Representative river index -> original turn hand.
+        SuitPermutation suits;
+        // Representative hand index -> physical hand index on the parent board.
         std::array<std::vector<unsigned>, 2> original;
     };
 
-    struct River {
+    struct Branch {
         Deals deals;
+        // Prefix of each seat's hand rows across representative boards on this street.
+        std::array<size_t, 2> first_row{};
         std::vector<Outcome> outcomes;
-        // The river is strength ordered. The turn has a different order and
-        // may also have one policy row for an entire suit orbit.
+        std::unique_ptr<Runouts> next;  // Only a turn branch has children.
+        // A parent hand group can split after a card is revealed.
         std::array<std::vector<unsigned>, 2> parent;
         std::array<std::vector<double>, 2> probability;
 
-        explicit River(Deals&& ranked) : deals(std::move(ranked)) {}
+        explicit Branch(Deals&& ranked) : deals(std::move(ranked)) {}
     };
 
     template <typename Real>
@@ -34,40 +39,44 @@ public:
     using Workspace = WorkspaceFor<double>;
 
     static constexpr size_t max_rivers = deck_size - 4;
-    static size_t estimate_bytes(size_t hands, size_t threads);
+    static constexpr size_t max_turns = deck_size - 3;
+    static size_t estimate_bytes(size_t hands, size_t threads, Street street);
 
-    std::vector<River> rivers;
+    std::vector<Branch> branches;
     size_t legal_cards = 0;
 
-    Runouts(const Spot& spot, const Deals& turn, const SolveConfig& config);
+    Runouts(const Spot& spot, const Deals& parent, const SolveConfig& config);
 
     template <typename Real>
-    void gather(const River& river, int player, std::span<const Real> turn_reach,
+    void gather(const Branch& branch, int player, std::span<const Real> parent_reach,
                 WorkspaceFor<Real>& work) const {
-        const auto& parent = river.parent[player];
+        const auto& parent = branch.parent[player];
         auto& reach = work.reach[player];
         reach.resize(parent.size());
 
         for (size_t i = 0; i < parent.size(); i++)
-            reach[i] = turn_reach[parent[i]];
+            reach[i] = parent_reach[parent[i]];
     }
 
     template <typename Real>
-    void scatter(const River& river, int player, std::span<const Real> river_values,
-                 std::span<Real> turn_values, bool sampled) const {
-        const auto& parent = river.parent[player];
+    void scatter(const Branch& branch, int player, std::span<const Real> child_values,
+                 std::span<Real> parent_values, bool sampled) const {
+        const auto& parent = branch.parent[player];
         // Uniform sampling over representatives needs the inverse selection probability.
-        const Real scale = sampled ? rivers.size() : 1;
+        const Real scale = sampled ? branches.size() : 1;
 
         for (size_t i = 0; i < parent.size(); i++) {
             const auto h = parent[i];
-            turn_values[h] +=
-                river_values[i] * static_cast<Real>(river.probability[player][i]) * scale;
+            parent_values[h] +=
+                child_values[i] * static_cast<Real>(branch.probability[player][i]) * scale;
         }
     }
 
 private:
-    static bool rank_river(const Spot& spot, const Deals& turn, CardId card, Deals& river);
+    Runouts(Game game, const std::string& board, const Deals& parent, bool export_hands,
+            std::span<const SuitPermutation> symmetries);
+
+    static bool deal(const std::string& board, const Deals& parent, CardId card, Deals& child);
 };
 
 }  // namespace river::plo

@@ -1,3 +1,5 @@
+// Expand Omaha range expressions into weighted combos using rank, suit and board filters.
+
 #include "omaha_cards.hpp"
 
 #include <algorithm>
@@ -544,8 +546,8 @@ Range parse_range(Game game, std::string_view board_text, std::string_view range
     if (result.empty())
         throw std::invalid_argument("No Omaha combos match this range on the board");
 
-    // A turn has a different ordering on each runout. Rank only complete boards.
-    if (board_text.size() == 8) return result;
+    // An incomplete board has a different ordering on each runout. Rank only complete boards.
+    if (board_text.size() < 10) return result;
 
     for (auto& hand : result)
         hand.rank = board.evaluate(hand);

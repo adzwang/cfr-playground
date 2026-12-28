@@ -115,7 +115,7 @@ combined solves. See [omaha_cases.py](omaha_cases.py) for ranges and menus.
 * Wall time includes startup and final evaluation. Loop time includes the
   best-response checks. The last check always covers every possible river.
 * Peak MiB is the highest resident set reported by GNU time. CFR MiB counts
-  the three persistent training arrays. The benchmark omits strategy export.
+  the two persistent training arrays. The benchmark omits strategy export.
 * Rivers counts trained representative subtrees per chance node.
 * Exploitability is in chips. The same number of sampled iterations can
   produce a much less accurate strategy. To compare time to a target use
@@ -254,3 +254,24 @@ The solver precomputes rank boundaries and caches current strategies until
 regrets change. The latter costs one extra double per action and acting
 hand at each decision. For the full-range default tree, 296 action edges
 times 1,081 hands times 8 bytes is about 2.44 MiB of extra strategy data.
+
+## Flop and turn memory
+
+```sh
+bazel build //poker:flop
+python3 -B poker/benchmark/turn_benchmark.py --case flop4 --threads 3 --iterations 25
+python3 -B poker/benchmark/turn_benchmark.py --case flop4-standard --threads 6 --iterations 3
+python3 -B poker/benchmark/turn_benchmark.py --case turn4-wide --fp32 --iterations 6 --repeat 5
+```
+
+The flop cases compare exact enumeration with and without suit grouping.
+`flop4`, `flop5` and `flop6` have a 100-chip pot, 100 behind and only
+all-in bets. `flop4-standard` uses the standard opening menu on all three
+streets. The rivers column counts representative ordered turn-river pairs.
+Use the [flop CLI](../flop.md) to measure time to an exploitability target.
+
+The wide turn case uses four double-suited hand classes per player.
+At six iterations, compare peak memory and training time. This short test
+does not establish convergence. The two persistent arrays take 8 bytes per
+hand and action in FP32 or 16 bytes in FP64. Peak memory also includes
+the tree, runout data and each worker's temporary action probabilities.

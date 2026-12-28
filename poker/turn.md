@@ -139,16 +139,22 @@ Cross-spot reuse in `solve_batch` currently applies to river-only solves.
 
 ## Memory layout and precision
 
-The solver builds one labeled betting template per history ending in a
-river deal. It then flattens the expanded tree into a single vector of
-[`ExecutionNode` records](betting_tree.hpp). Siblings sit next to each
-other. Child `a` is at index `first_child + a`. A record uses 32 bytes on
-x86-64. The strings and child vectors live only in the templates.
+A bet of 50 after a check-through offers the same legal responses on every
+river with that pot and stack. The solver stores these instructions once in
+a flat vector of [execution nodes](betting_tree.hpp). Each betting history
+still has its own subtree. Siblings sit next to each other. Action `a` leads
+to `first_child + a`. A chance node points to one shared betting template.
 
-At each decision the policy, regrets and cumulative strategy use three
-separate arrays. Each uses the same index `offset + a * hands + h` for
-action `a` and hand `h`. The inner loop reads adjacent hands. With
-`--fp32`, a 64-byte cache line holds 16 consecutive entries of one array.
+Regrets and cumulative strategies remain separate for every board and history.
+Suppose a decision has two actions and the first three river boards have 10,
+8 and 9 hands respectively for the acting seat. The first board occupies 20
+entries in each array, the second 16 and the third 18. The third board starts
+at `node.offset + 2 * (10 + 8)`. The solver computes each board's prefix
+once after blocker removal and suit grouping.
+
+Within a board, action `a` and hand `h` use `board_offset + a * hands + h`.
+Each worker computes current probabilities in temporary space per depth.
+With `--fp32`, a 64-byte cache line holds 16 consecutive entries of one array.
 The default double precision holds eight. Evaluation and strategy export
 use doubles in both cases. See the [Omaha options](omaha.md) for details.
 
@@ -195,7 +201,7 @@ bazel test //poker:turn_test //poker:turn_verify --test_output=all
 
 The [benchmark guide](benchmark/README.md#two-street-measurements) covers
 CPU profiling and memory. `--stats` reports the number of legal cards,
-representatives and bytes in the three training arrays. The default 2 GiB
-memory check is a conservative sizing estimate based on up to 48 runouts
-before symmetry reduction. It can reject a spot that would fit after grouping.
-Start with narrow ranges and small menus. `--summary` avoids output tables.
+representatives, execution tree bytes and bytes in the two training arrays.
+Use [`--estimate --summary`](flop.md#estimate-memory-before-training) to count
+the actual training rows after suit grouping. The default 2 GiB budget also
+allows for setup, workspaces and any requested output tables.

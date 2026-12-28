@@ -1,3 +1,5 @@
+// Run the fixed CUDA turn benchmark and evaluate its learned strategy on the CPU.
+
 #include "device.hpp"
 #include "game.hpp"
 #include "verify.hpp"

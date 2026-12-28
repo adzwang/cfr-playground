@@ -1,3 +1,5 @@
+// Convert between card names, deck indices, ranks and suits shared by Hold'em and Omaha.
+
 #pragma once
 
 #include <stdexcept>

@@ -1,0 +1,37 @@
+// Share the memory layout of blocker lists, rank boundaries and batch requests with NVRTC.
+
+#pragma once
+
+namespace river {
+namespace plo {
+
+struct Segment {
+    int begin;
+    int end;
+};
+
+// Signed, one-based indices into a terminal's inclusive prefix sums.
+// Zero denotes an empty interval. Odd subsets subtract and even subsets add.
+struct Query {
+    int weaker;
+    int weaker_or_tied;
+    int total;
+};
+
+struct Job {
+    const Segment* segments;
+    const int* columns;
+    const int* offsets;
+    const Query* queries;
+    int short_lists;
+    int lists;
+    int hands;
+    int reach;
+    int prefix;
+    int values;
+    float payoff;
+    int showdown;
+};
+
+}  // namespace plo
+}  // namespace river

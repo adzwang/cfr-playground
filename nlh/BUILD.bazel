@@ -1,0 +1,33 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("//tools:copts.bzl", "COPTS")
+
+cc_library(
+    name = "card",
+    hdrs = ["card.hpp"],
+)
+
+cc_library(
+    name = "solver",
+    srcs = ["cards.cpp", "solver.cpp"],
+    hdrs = ["solver.hpp"],
+    copts = COPTS,
+    deps = [":card"],
+)
+
+cc_binary(
+    name = "river",
+    srcs = ["main.cpp"],
+    copts = COPTS,
+    deps = [":solver"],
+)
+
+cc_test(
+    name = "solver_test",
+    size = "small",
+    srcs = ["solver_test.cpp"],
+    copts = COPTS,
+    deps = [
+        ":card",
+        ":solver",
+    ],
+)

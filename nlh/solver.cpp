@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <deque>
 #include <numeric>
 #include <set>
@@ -32,22 +33,109 @@ using Values = std::vector<double>;
 using Matrix = std::vector<Values>;
 using Reach = std::array<Values, 2>;
 
+// Terminal sweeps only need two card IDs. Store them next to each other
+// in the same order as the sorted hands and reach vectors.
+struct HoleCards {
+    std::uint8_t first;
+    std::uint8_t second;
+
+    HoleCards(const Hand& hand)
+        : first(static_cast<std::uint8_t>(hand.first)),
+          second(static_cast<std::uint8_t>(hand.second)) {}
+};
+
+using Blockers = std::vector<HoleCards>;
+
 struct Mass {
     double total = 0;
     double by_card[deck_size]{};
 
-    void add(const Hand& h, double w) {
+    void add(HoleCards h, double w) {
+        if (w == 0) return;
+
         total += w;
         by_card[h.first] += w;
         by_card[h.second] += w;
     }
 
-    double compatible(const Hand& h) const { return total - by_card[h.first] - by_card[h.second]; }
+    double compatible(HoleCards h) const { return total - by_card[h.first] - by_card[h.second]; }
 };
+
+// All hero combos of the same rank have the same opponent rank boundaries.
+// Blocked cards and reach weights still depend on the individual hands and history.
+struct RankGroup {
+    size_t begin;
+    size_t end;
+    size_t weaker_end;
+    size_t stronger_begin;
+};
+
+using RankGroups = std::vector<RankGroup>;
+
+RankGroups group_ranks(const Range& own, const Range& opponents) {
+    RankGroups groups;
+    size_t i = 0;
+    size_t j = 0;
+
+    while (i < own.size()) {
+        const size_t begin = i;
+        const auto rank = own[i].rank;
+
+        while (i < own.size() && own[i].rank == rank) {
+            i++;
+        }
+
+        while (j < opponents.size() && opponents[j].rank < rank) {
+            j++;
+        }
+
+        const size_t weaker_end = j;
+
+        while (j < opponents.size() && opponents[j].rank == rank) {
+            j++;
+        }
+
+        groups.push_back({begin, i, weaker_end, j});
+    }
+
+    return groups;
+}
+
+void evaluate_showdown(const Blockers& own, const Blockers& opponents, const RankGroups& groups,
+                       std::span<const double> reach, double stake, std::span<double> values) {
+    Mass wins;
+    size_t j = 0;
+
+    for (const auto& group : groups) {
+        for (; j < group.weaker_end; j++) {
+            wins.add(opponents[j], reach[j]);
+        }
+
+        for (size_t i = group.begin; i < group.end; i++) {
+            values[i] = stake * wins.compatible(own[i]);
+        }
+    }
+
+    Mass losses;
+    j = opponents.size();
+
+    for (auto group = groups.rbegin(); group != groups.rend(); ++group) {
+        while (j > group->stronger_begin) {
+            --j;
+            losses.add(opponents[j], reach[j]);
+        }
+
+        for (size_t i = group->begin; i < group->end; i++) {
+            values[i] -= stake * losses.compatible(own[i]);
+        }
+    }
+}
 
 struct Deals {
     std::array<Range, 2> hands;
     Reach initial;
+    std::array<Blockers, 2> blockers;
+    std::array<RankGroups, 2> groups;
     std::array<std::vector<int>, 2> identical;
     double normalizer;
 
@@ -76,13 +164,18 @@ struct Deals {
                 });
             });
 
+            blockers[index_of(p)].reserve(hands[index_of(p)].size());
+
             for (auto& h : hands[index_of(p)]) {
                 initial[index_of(p)].push_back(h.weight);
+                blockers[index_of(p)].emplace_back(h);
             }
         }
 
-        // Look up shared combos so fold payoffs can correct for double counting.
+        // Rank boundaries and overlapping combos stay fixed for the whole solve.
         for (Player p : {OOP, IP}) {
+            groups[index_of(p)] = group_ranks(hands[index_of(p)], hands[index_of(opponent(p))]);
+
             int index[deck_size][deck_size]{};
             int i = 0;
 
@@ -110,8 +203,8 @@ struct Deals {
     }
 
     void fold(Player player, const Values& opponent_reach, double payoff, Values& values) const {
-        const auto& own_hands = hands[index_of(player)];
-        const auto& opponent_hands = hands[index_of(opponent(player))];
+        const auto& own_hands = blockers[index_of(player)];
+        const auto& opponent_hands = blockers[index_of(opponent(player))];
 
         Mass mass;
 
@@ -132,28 +225,10 @@ struct Deals {
 
 void showdown(const Range& own_hands, const Range& opponent_hands,
               std::span<const double> opponent_reach, double stake, std::span<double> values) {
-    // Two linear sweeps over sorted ranges. Strict comparisons omit ties,
-    // including the identical combo, so no double-block correction is needed.
-    std::ranges::fill(values, 0.0);
-
-    for (int direction : {1, -1}) {
-        Mass mass;
-        const int num_hands = values.size();
-        const int num_opponent_hands = opponent_reach.size();
-        int j = direction == 1 ? 0 : num_opponent_hands - 1;
-
-        for (int i = direction == 1 ? 0 : num_hands - 1; i >= 0 && i < num_hands; i += direction) {
-            const auto& hero = own_hands[i];
-
-            while (j >= 0 && j < num_opponent_hands &&
-                   direction * opponent_hands[j].rank < direction * hero.rank) {
-                mass.add(opponent_hands[j], opponent_reach[j]);
-                j += direction;
-            }
-
-            values[i] += direction * stake * mass.compatible(hero);
-        }
-    }
+    const auto groups = group_ranks(own_hands, opponent_hands);
+    const Blockers own(own_hands.begin(), own_hands.end());
+    const Blockers opponents(opponent_hands.begin(), opponent_hands.end());
+    evaluate_showdown(own, opponents, groups, opponent_reach, stake, values);
 }
 
 namespace {
@@ -216,6 +291,8 @@ struct Node {
     std::vector<std::string> actions;
     std::vector<Node> children;
 
+    Matrix current_strategy;
+    bool strategy_dirty = true;
     Matrix regret_sum;
     Matrix strategy_sum;
 
@@ -230,6 +307,7 @@ struct Node {
     void init(const Deals& deals) {
         const auto num_hands = deals.hands[index_of(player)].size();
 
+        current_strategy = Matrix(actions.size(), Values(num_hands));
         regret_sum = Matrix(actions.size(), Values(num_hands));
         strategy_sum = Matrix(actions.size(), Values(num_hands));
     }
@@ -333,8 +411,9 @@ struct Tree {
     void walk(Node& node, Player player, const Values& own_reach, const Values& opponent_reach,
               Mode mode, const Update* update, size_t depth, Values& node_util) {
         if (node.kind == Node::Kind::Showdown) {
-            showdown(deals.hands[index_of(player)], deals.hands[index_of(opponent(player))],
-                     opponent_reach, node.payoff, node_util);
+            evaluate_showdown(
+                deals.blockers[index_of(player)], deals.blockers[index_of(opponent(player))],
+                deals.groups[index_of(player)], opponent_reach, node.payoff, node_util);
             return;
         }
 
@@ -352,11 +431,21 @@ struct Tree {
 
         auto& work = workspaces[depth];
         work.prepare(num_actions, reach.size(), own_reach.size());
-        node.policy(mode != Mode::Train, work.strategy, work.totals);
+
+        // Alternating traversals use a policy twice between regret updates.
+        // Best responses read the average without overwriting the training cache.
+        if (mode != Mode::Train) {
+            node.policy(true, work.strategy, work.totals);
+        } else if (node.strategy_dirty) {
+            node.policy(false, node.current_strategy, work.totals);
+            node.strategy_dirty = false;
+        }
+
+        const auto& policy = mode == Mode::Train ? node.current_strategy : work.strategy;
         std::ranges::fill(node_util, 0.0);
 
         for (size_t action = 0; action < num_actions; action++) {
-            const auto& strategy = work.strategy[action];
+            const auto& strategy = policy[action];
             auto& action_util = work.action_util[action];
 
             for (size_t hand = 0; hand < reach.size(); hand++) {
@@ -381,6 +470,8 @@ struct Tree {
 
         if (!acting || mode != Mode::Train) return;
 
+        node.strategy_dirty = true;
+
         for (size_t action = 0; action < num_actions; action++) {
             for (size_t hand = 0; hand < node_util.size(); hand++) {
                 double& regret = node.regret_sum[action][hand];
@@ -396,7 +487,7 @@ struct Tree {
                 }
 
                 node.strategy_sum[action][hand] +=
-                    update->average_weight * own_reach[hand] * work.strategy[action][hand];
+                    update->average_weight * own_reach[hand] * policy[action][hand];
             }
         }
     }

@@ -142,6 +142,27 @@ void range_classes() {
     invalid([] { parse_range("AcAdAhAs2c", "AA"); });
 }
 
+void delayed_average() {
+    Spot spot{board, {"QsQh", "AsAh,JsJh"}, 100, 100, {100}};
+
+    // At the root, own reach is constant. Isolate each training iteration
+    // by delaying the average until the last update.
+    auto check_frequency = [&](int iterations, int delay) {
+        SolveConfig config;
+        config.max_iterations = iterations;
+        config.averaging_delay = delay;
+        config.linear_averaging = true;
+
+        return frequency(solve(spot, config), "root", "QsQh", "check");
+    };
+
+    const double second = check_frequency(2, 1);
+    const double third = check_frequency(3, 2);
+    const double fourth = check_frequency(4, 3);
+
+    near(check_frequency(4, 1), (second + 2 * third + 3 * fourth) / 6);
+}
+
 void convergence() {
     Spot spot{board, {"QsQh", "AsAh,JsJh"}, 100, 100, {100}};
     SolveConfig config;
@@ -327,6 +348,7 @@ int main() {
     cards();
     blockers();
     range_classes();
+    delayed_average();
     convergence();
     bet_sizes();
     all_in_threshold();

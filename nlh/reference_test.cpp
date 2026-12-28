@@ -29,14 +29,9 @@ double reference(const Hand& hero, const Range& opponents, const std::vector<dou
     return expected;
 }
 
-void compare(const Range& own, const Range& opponents, std::mt19937& random) {
+void verify(const Range& own, const Range& opponents, const std::vector<double>& reach) {
     constexpr double stake = 37.5;
-    std::vector<double> reach(opponents.size());
     std::vector<double> values(own.size(), 123);
-
-    for (double& weight : reach) {
-        weight = random() % 4 == 0 ? 0 : std::generate_canonical<double, 32>(random);
-    }
 
     showdown(own, opponents, reach, stake, values);
 
@@ -50,9 +45,40 @@ void compare(const Range& own, const Range& opponents, std::mt19937& random) {
     }
 }
 
+void compare(const Range& own, const Range& opponents, std::mt19937& random) {
+    std::vector<double> reach(opponents.size());
+
+    for (double& weight : reach) {
+        weight = random() % 4 == 0 ? 0 : std::generate_canonical<double, 32>(random);
+    }
+
+    verify(own, opponents, reach);
+}
+
+void sparse_reach() {
+    constexpr auto board = "2c4d6h8sTc";
+    const auto own = parse_range(board, "JsJh,QsQh,KsKh,AsAh");
+    const auto opponents = parse_range(board, "Qs8d,JsJh,QsQh,AsAh");
+
+    verify(own, opponents, {0, 0, 0, 0});
+    verify(own, opponents, {0.75, 0, 0, 0.25});
+
+    // Only exactly zero reach may be skipped.
+    std::vector<double> values(own.size());
+    const std::vector<double> tiny{0, 1e-25, 0, 0};
+
+    showdown(own, opponents, tiny, 1, values);
+
+    if (values[1] != tiny[1]) {
+        throw std::runtime_error("Nonzero reach was lost");
+    }
+}
+
 }  // namespace
 
 int main() {
+    sparse_reach();
+
     std::mt19937 random(314159);
     std::array<CardId, deck_size> deck;
     std::iota(deck.begin(), deck.end(), 0);

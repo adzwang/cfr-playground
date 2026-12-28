@@ -1,0 +1,10 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("//tools:copts.bzl", "COPTS")
+
+cc_binary(
+    name = "benchmark",
+    srcs = ["benchmark.cpp"],
+    copts = COPTS,
+    visibility = ["//nlh:__pkg__"],
+    deps = ["//nlh:solver"],
+)

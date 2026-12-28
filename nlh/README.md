@@ -44,6 +44,9 @@ are in chips.
 
 ## Benchmarks and verification
 
+See the [CPU benchmark guide](benchmark/README.md) for time-to-target runs,
+sampling profiles and paired comparisons between revisions.
+
 ```sh
 bazel run //nlh:benchmark
 bazel test //nlh:all

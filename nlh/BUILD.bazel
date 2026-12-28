@@ -14,6 +14,7 @@ cc_library(
         "solver.hpp",
     ],
     copts = COPTS,
+    visibility = ["//nlh/benchmark:__pkg__"],
     deps = [":card"],
 )
 
@@ -35,11 +36,9 @@ cc_test(
     ],
 )
 
-cc_binary(
+alias(
     name = "benchmark",
-    srcs = ["benchmark.cpp"],
-    copts = COPTS,
-    deps = [":solver"],
+    actual = "//nlh/benchmark:benchmark",
 )
 
 cc_test(

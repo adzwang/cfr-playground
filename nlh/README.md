@@ -12,6 +12,55 @@ In `//nlh:river`, `//nlh` selects the directory containing `BUILD.bazel` and
 depend on the `solver` library. The package uses the repo's C++23 settings
 and shared compiler flags. To compile without running, use `bazel build //nlh:river`.
 
+## Solve to an exploitability target
+
+```sh
+bazel run //nlh:river -- 2c4d6h8sTc 'TT+,ATs+,KQs,76s:0.5' 'AKo,88+,A9s+' 100 400 standard 5000 \
+    --target=0.001 --interval=100 --progress --summary --algorithm=dcfr
+```
+
+The target is a fraction of the starting pot. Here 0.001 means 0.1% of the
+pot, or 0.1 chips. The solver checks the average strategy every 100 iterations
+and at the cap of 5,000. It stops at the first passing check. A single
+iteration updates OOP and then IP across their entire ranges.
+
+| Option | Effect |
+| --- | --- |
+| `--target=0.001` | Stop once the mean best-response gain meets the target. Omit for fixed iterations. |
+| `--interval=100` | Check every 100 iterations when a target or progress reporting is enabled. |
+| `--progress` | Write iteration count, exploitability as a percentage of the pot and elapsed seconds to stderr. |
+| `--summary` | Skip constructing and printing the strategy tables. |
+| `--algorithm=cfr+` | Default. Clip cumulative regrets at zero after each update. |
+| `--algorithm=cfr` | Retain signed cumulative regrets and match on the positive part. |
+| `--algorithm=dcfr` | Discount positive and negative regrets with exponents 1.5 and 0, and use quadratic averaging. |
+| `--delay=100` | Train through iteration 100 before accumulating averages or checking convergence. Default 0. |
+| `--linear` | Weight CFR or CFR+ averages by iteration since the delay. Default is uniform across iterations. |
+
+All three algorithms use alternating updates and weight the average policy
+by each hand's own reach. The C++ API accepts a `SolveConfig` with an
+optional `on_progress` callback. The integer overload still runs a fixed
+number of iterations. `Result::exploitability` and `Progress::exploitability`
+are in chips.
+
+## Benchmarks and verification
+
+```sh
+bazel run //nlh:benchmark
+bazel test //nlh:all
+```
+
+The benchmark reports median wall time over five solves for QQ versus AA/JJ
+(1,000 iterations) and all versus all (50 iterations). Both use the full
+standard betting tree with 100 in the pot and 400 behind. Timings include
+initialisation, training, best responses and constructing the strategy
+tables. Compare the same case, compiler and build settings across revisions.
+Iterations per second alone do not measure time to convergence.
+
+The reference test compares every hand's linear showdown value with direct
+pairwise enumeration on 1,000 seeded random boards and three full-range
+boards. Both paths share the hand evaluator. Separate solver tests cover
+hand rankings, analytical equilibria, range parsing, betting and stopping.
+
 ## Default bet sizes
 
 The default example uses a 100-chip pot and a 400-chip effective stack.
@@ -76,18 +125,26 @@ all-in threshold to allow an opening shove when listing chip amounts. No rake.
 
 ## Range format
 
-Each player supplies `all` or a comma-separated list of exact two-card
-combos without spaces. Use ranks `23456789TJQKA` and suits `cdhs`.
+Each player supplies `all`, a comma-separated list of combos and hand classes
+without spaces, or a file argument such as `@ranges/oop.txt`. Use ranks `23456789TJQKA` and suits `cdhs`.
 
 | Input | Meaning |
 | --- | --- |
+| `TT+` | TT, JJ, QQ, KK and AA |
+| `AK` | All suited and offsuit AK combos |
+| `AKs`, `AKo` | Suited AK only or offsuit AK only |
+| `ATs+` | ATs, AJs, AQs and AKs (first rank fixed) |
+| `76s:0.5` | All available suited 76 combos with weight 0.5 |
 | `QsQh` | Exactly the queen of spades and queen of hearts |
 | `AsAh,JsJh:0.5` | Aces have twice the starting weight of jacks |
 | `all` | All 1,081 combos that avoid the five board cards, with equal weights |
 
 Weights default to 1 and must be greater than 0 and at most 1. Omit zero-weight
-combos. Avoid board cards and duplicate combos, including reversed ones such
-as `AsAh,AhAs`. Shorthand like `QQ` or `AKs` isn't supported.
+combos. Write the higher rank first in a hand class. Class expansion skips
+blocked cards. Explicit combos containing board cards are errors, as are
+overlaps such as `KK+,AA` and `AsAh,AhAs`. Range files may contain one or
+more comma-separated entries per line. Blank lines are skipped. Relative
+paths resolve from the directory where you invoked Bazel.
 
 ### How reach changes
 
@@ -118,6 +175,11 @@ adding newly beaten opponent combos to a running total.
 | Our combo | Newly beaten by rank | Running total | Blocked weight | Win weight |
 | --- | --- | ---: | ---: | ---: |
 | `9s9h` | `7s7h`, `Qs8d` | 2 | 0 | 2 |
+| `TT+` | TT, JJ, QQ, KK and AA |
+| `AK` | All suited and offsuit AK combos |
+| `AKs`, `AKo` | Suited AK only or offsuit AK only |
+| `ATs+` | ATs, AJs, AQs and AKs (first rank fixed) |
+| `76s:0.5` | All available suited 76 combos with weight 0.5 |
 | `QsQh` | `JsJh` | 3 | 1 | 2 |
 | `KsKh` | None | 3 | 0 | 3 |
 

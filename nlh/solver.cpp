@@ -1,7 +1,10 @@
 #include "solver.hpp"
+#include "showdown.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <deque>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -92,7 +95,9 @@ struct Deals {
             }
         }
 
-        normalizer = expect(fold(OOP, initial[index_of(IP)], 1), OOP);
+        Values compatible(hands[index_of(OOP)].size());
+        fold(OOP, initial[index_of(IP)], 1, compatible);
+        normalizer = expect(compatible, OOP);
 
         if (!(normalizer > 0)) {
             throw std::invalid_argument("No compatible deals with positive mass");
@@ -104,7 +109,7 @@ struct Deals {
                                   0.0);
     }
 
-    Values fold(Player player, const Values& opponent_reach, double payoff) const {
+    void fold(Player player, const Values& opponent_reach, double payoff, Values& values) const {
         const auto& own_hands = hands[index_of(player)];
         const auto& opponent_hands = hands[index_of(opponent(player))];
 
@@ -114,47 +119,90 @@ struct Deals {
             mass.add(opponent_hands[j], opponent_reach[j]);
         }
 
-        Values values(own_hands.size());
-
         for (size_t i = 0; i < values.size(); i++) {
             int same = identical[index_of(player)][i];
             double correction = same < 0 ? 0 : opponent_reach[same];
 
             values[i] = payoff * (mass.compatible(own_hands[i]) + correction);
         }
-
-        return values;
     }
+};
 
-    Values showdown(Player player, const Values& opponent_reach, double stake) const {
-        const auto& own_hands = hands[index_of(player)];
-        const auto& opponent_hands = hands[index_of(opponent(player))];
+}  // namespace
 
-        // Two linear sweeps over sorted ranges. Strict comparisons omit ties,
-        // including the identical combo, so no double-block correction is needed.
-        Values values(own_hands.size());
+void showdown(const Range& own_hands, const Range& opponent_hands,
+              std::span<const double> opponent_reach, double stake, std::span<double> values) {
+    // Two linear sweeps over sorted ranges. Strict comparisons omit ties,
+    // including the identical combo, so no double-block correction is needed.
+    std::ranges::fill(values, 0.0);
 
-        for (int direction : {1, -1}) {
-            Mass mass;
-            const int num_hands = values.size();
-            const int num_opponent_hands = opponent_reach.size();
-            int j = direction == 1 ? 0 : num_opponent_hands - 1;
+    for (int direction : {1, -1}) {
+        Mass mass;
+        const int num_hands = values.size();
+        const int num_opponent_hands = opponent_reach.size();
+        int j = direction == 1 ? 0 : num_opponent_hands - 1;
 
-            for (int i = direction == 1 ? 0 : num_hands - 1; i >= 0 && i < num_hands;
-                 i += direction) {
-                const auto& hero = own_hands[i];
+        for (int i = direction == 1 ? 0 : num_hands - 1; i >= 0 && i < num_hands; i += direction) {
+            const auto& hero = own_hands[i];
 
-                while (j >= 0 && j < num_opponent_hands &&
-                       direction * opponent_hands[j].rank < direction * hero.rank) {
-                    mass.add(opponent_hands[j], opponent_reach[j]);
-                    j += direction;
-                }
-
-                values[i] += direction * stake * mass.compatible(hero);
+            while (j >= 0 && j < num_opponent_hands &&
+                   direction * opponent_hands[j].rank < direction * hero.rank) {
+                mass.add(opponent_hands[j], opponent_reach[j]);
+                j += direction;
             }
+
+            values[i] += direction * stake * mass.compatible(hero);
+        }
+    }
+}
+
+namespace {
+
+// Sibling actions run sequentially. Reuse one set of temporary vectors at
+// each depth across all siblings, iterations and best-response traversals.
+struct Workspace {
+    Matrix strategy;
+    Matrix action_util;
+    Values next_reach;
+    Values totals;
+
+    void prepare(size_t actions, size_t hands, size_t own_hands) {
+        if (strategy.size() < actions) {
+            strategy.resize(actions);
+            action_util.resize(actions);
         }
 
-        return values;
+        next_reach.resize(hands);
+        totals.resize(hands);
+
+        for (size_t action = 0; action < actions; action++) {
+            strategy[action].resize(hands);
+            action_util[action].resize(own_hands);
+        }
+    }
+};
+
+struct Update {
+    Algorithm algorithm;
+    double average_weight;
+    double positive_discount = 1;
+    double negative_discount = 1;
+
+    Update(const SolveConfig& config, IterationCount iteration) : algorithm(config.algorithm) {
+        const double age = std::max(0, iteration - config.averaging_delay);
+        average_weight = config.linear_averaging ? age : double(age > 0);
+
+        if (algorithm == Algorithm::DCFR) {
+            // DCFR(1.5, 0, 2). Apply the previous round's discount before
+            // adding this round's regret. Quadratic weights give the same
+            // normalised average as discounting the running strategy sum.
+            const double previous = iteration - 1;
+            const double factor = previous * std::sqrt(previous);
+
+            positive_discount = factor / (factor + 1);
+            negative_discount = 0.5;
+            average_weight = age * age;
+        }
     }
 };
 
@@ -186,22 +234,25 @@ struct Node {
         strategy_sum = Matrix(actions.size(), Values(num_hands));
     }
 
-    Matrix policy(bool average) const {
-        Matrix strategy = average ? strategy_sum : regret_sum;
+    void policy(bool average, Matrix& strategy, Values& totals) const {
+        const Matrix& weights = average ? strategy_sum : regret_sum;
+        const double uniform = 1.0 / actions.size();
 
-        for (size_t hand = 0; hand < strategy.front().size(); hand++) {
-            double total = 0;
+        std::ranges::fill(totals, 0.0);
 
-            for (auto& row : strategy) {
-                total += row[hand];
-            }
-
-            for (auto& row : strategy) {
-                row[hand] = total > 0 ? row[hand] / total : 1.0 / strategy.size();
+        for (const auto& row : weights) {
+            for (size_t hand = 0; hand < totals.size(); hand++) {
+                totals[hand] += std::max(0.0, row[hand]);
             }
         }
 
-        return strategy;
+        for (size_t action = 0; action < actions.size(); action++) {
+            for (size_t hand = 0; hand < totals.size(); hand++) {
+                const double weight = std::max(0.0, weights[action][hand]);
+
+                strategy[action][hand] = totals[hand] > 0 ? weight / totals[hand] : uniform;
+            }
+        }
     }
 };
 
@@ -209,6 +260,8 @@ struct Tree {
     const Spot& spot;
     Deals deals;
     double half;
+    std::deque<Workspace> workspaces;
+    Values root_util;
 
     explicit Tree(const Spot& s) : spot(s), deals(s), half(s.pot / 2.0) {}
 
@@ -275,70 +328,87 @@ struct Tree {
 
     enum class Mode { Train, Average, BestResponse };
 
-    // Returns one counterfactual value per hand of player. Opponent reach is
+    // Writes one counterfactual value per hand of player. Opponent reach is
     // already included at the leaves, so opponent branches simply add.
-    Values walk(Node& node, Player player, const Values& own_reach, const Values& opponent_reach,
-                Mode mode) const {
+    void walk(Node& node, Player player, const Values& own_reach, const Values& opponent_reach,
+              Mode mode, const Update* update, size_t depth, Values& node_util) {
         if (node.kind == Node::Kind::Showdown) {
-            return deals.showdown(player, opponent_reach, node.payoff);
+            showdown(deals.hands[index_of(player)], deals.hands[index_of(opponent(player))],
+                     opponent_reach, node.payoff, node_util);
+            return;
         }
 
         if (node.kind == Node::Kind::Fold) {
-            return deals.fold(player, opponent_reach, player == OOP ? node.payoff : -node.payoff);
+            const double payoff = player == OOP ? node.payoff : -node.payoff;
+            deals.fold(player, opponent_reach, payoff, node_util);
+            return;
         }
 
-        bool acting = node.player == player;
-        auto strategy = node.policy(mode != Mode::Train);
+        const bool acting = node.player == player;
+        const auto& reach = acting ? own_reach : opponent_reach;
+        const auto num_actions = node.actions.size();
 
-        Matrix action_util;
-        Values node_util(own_reach.size());
+        if (workspaces.size() <= depth) workspaces.emplace_back();
 
-        // Follow each action with the updated reach of the player who took it.
-        for (size_t action = 0; action < strategy.size(); action++) {
-            Values next_reach = acting ? own_reach : opponent_reach;
+        auto& work = workspaces[depth];
+        work.prepare(num_actions, reach.size(), own_reach.size());
+        node.policy(mode != Mode::Train, work.strategy, work.totals);
+        std::ranges::fill(node_util, 0.0);
 
-            for (size_t hand = 0; hand < next_reach.size(); hand++) {
-                next_reach[hand] *= strategy[action][hand];
+        for (size_t action = 0; action < num_actions; action++) {
+            const auto& strategy = work.strategy[action];
+            auto& action_util = work.action_util[action];
+
+            for (size_t hand = 0; hand < reach.size(); hand++) {
+                work.next_reach[hand] = reach[hand] * strategy[hand];
             }
 
-            action_util.push_back(
-                acting ? walk(node.children[action], player, next_reach, opponent_reach, mode)
-                       : walk(node.children[action], player, own_reach, next_reach, mode));
+            walk(node.children[action], player, acting ? work.next_reach : own_reach,
+                 acting ? opponent_reach : work.next_reach, mode, update, depth + 1, action_util);
 
             for (size_t hand = 0; hand < node_util.size(); hand++) {
-                double util = action_util.back()[hand];
+                const double util = action_util[hand];
 
                 if (!acting) {
                     node_util[hand] += util;
                 } else if (mode == Mode::BestResponse) {
                     node_util[hand] = action == 0 ? util : std::max(node_util[hand], util);
                 } else {
-                    node_util[hand] += strategy[action][hand] * util;
+                    node_util[hand] += strategy[hand] * util;
                 }
             }
         }
 
-        // Update each private hand independently, clipping cumulative regret at zero.
-        if (acting && mode == Mode::Train) {
-            for (size_t action = 0; action < strategy.size(); action++) {
-                for (size_t hand = 0; hand < node_util.size(); hand++) {
-                    double& regret_sum = node.regret_sum[action][hand];
-                    regret_sum =
-                        std::max(0.0, regret_sum + action_util[action][hand] - node_util[hand]);
+        if (!acting || mode != Mode::Train) return;
 
-                    node.strategy_sum[action][hand] += own_reach[hand] * strategy[action][hand];
+        for (size_t action = 0; action < num_actions; action++) {
+            for (size_t hand = 0; hand < node_util.size(); hand++) {
+                double& regret = node.regret_sum[action][hand];
+
+                if (update->algorithm == Algorithm::DCFR) {
+                    regret *= regret > 0 ? update->positive_discount : update->negative_discount;
                 }
+
+                regret = regret + work.action_util[action][hand] - node_util[hand];
+
+                if (update->algorithm == Algorithm::CFRPlus) {
+                    regret = std::max(0.0, regret);
+                }
+
+                node.strategy_sum[action][hand] +=
+                    update->average_weight * own_reach[hand] * work.strategy[action][hand];
             }
         }
-
-        return node_util;
     }
 
-    double evaluate(Node& root, Player p, Mode mode) const {
-        auto values =
-            walk(root, p, deals.initial[index_of(p)], deals.initial[index_of(opponent(p))], mode);
+    double evaluate(Node& root, Player player, Mode mode, const Update* update = nullptr) {
+        const auto& own = deals.initial[index_of(player)];
+        const auto& opp = deals.initial[index_of(opponent(player))];
 
-        return deals.expect(values, p) / deals.normalizer;
+        root_util.resize(own.size());
+        walk(root, player, own, opp, mode, update, 0, root_util);
+
+        return deals.expect(root_util, player) / deals.normalizer;
     }
 
     void collect(const Node& node, std::string history, Result& result) const {
@@ -346,7 +416,9 @@ struct Tree {
             return;
         }
 
-        Strategy s{history, node.player, node.actions, {}, node.policy(true)};
+        Values totals(deals.hands[index_of(node.player)].size());
+        Strategy s{history, node.player, node.actions, {}, Matrix(node.actions.size(), totals)};
+        node.policy(true, s.probabilities, totals);
 
         for (auto& h : deals.hands[index_of(node.player)]) {
             s.hands.push_back(h.name());
@@ -387,8 +459,26 @@ std::vector<Chips> standard_bets(Chips pot, Chips stack) {
     return bets;
 }
 
-Result solve(const Spot& spot, IterationCount iterations) {
-    if (iterations <= 0 || spot.pot <= 0 || spot.stack <= 0 || spot.bets.empty()) {
+Result solve(const Spot& spot, const SolveConfig& config) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+
+    if (config.evaluation_interval <= 0 || config.averaging_delay < 0 ||
+        config.averaging_delay >= config.max_iterations) {
+        throw std::invalid_argument(
+            "Expected a positive interval and a delay shorter than the solve");
+    }
+
+    if (config.target_exploitability &&
+        (!std::isfinite(*config.target_exploitability) || *config.target_exploitability < 0)) {
+        throw std::invalid_argument("Invalid exploitability target");
+    }
+
+    if (config.algorithm == Algorithm::DCFR && config.linear_averaging) {
+        throw std::invalid_argument("DCFR uses quadratic averaging");
+    }
+
+    if (config.max_iterations <= 0 || spot.pot <= 0 || spot.stack <= 0 || spot.bets.empty()) {
         throw std::invalid_argument(
             "Expected positive iterations, pot, stack and at least one bet");
     }
@@ -413,20 +503,51 @@ Result solve(const Spot& spot, IterationCount iterations) {
 
     using enum Tree::Mode;
 
-    for (IterationCount t = 0; t < iterations; t++) {
-        for (Player p : {OOP, IP}) {
-            tree.evaluate(root, p, Train);
+    Result result{};
+    const bool monitor = config.target_exploitability.has_value() || config.on_progress;
+
+    while (result.iterations < config.max_iterations) {
+        result.iterations++;
+        Update update(config, result.iterations);
+
+        for (Player player : {OOP, IP}) {
+            tree.evaluate(root, player, Train, &update);
+        }
+
+        if (result.iterations <= config.averaging_delay) continue;
+
+        const bool checkpoint = monitor && result.iterations % config.evaluation_interval == 0;
+
+        if (!checkpoint && result.iterations < config.max_iterations) continue;
+
+        const double oop_response = tree.evaluate(root, OOP, BestResponse);
+        const double ip_response = tree.evaluate(root, IP, BestResponse);
+        result.exploitability = std::max(0.0, (oop_response + ip_response) / 2);
+
+        if (config.on_progress) {
+            const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
+            config.on_progress({result.iterations, result.exploitability, seconds});
+        }
+
+        if (config.target_exploitability &&
+            result.exploitability <= *config.target_exploitability * spot.pot) {
+            result.target_reached = true;
+            break;
         }
     }
 
-    Result result{};
-
     result.oop_ev = tree.half + tree.evaluate(root, OOP, Average);
-    result.exploitability =
-        (tree.evaluate(root, OOP, BestResponse) + tree.evaluate(root, IP, BestResponse)) / 2;
-
-    tree.collect(root, "root", result);
+    if (config.collect_strategies) {
+        tree.collect(root, "root", result);
+    }
 
     return result;
+}
+
+Result solve(const Spot& spot, IterationCount iterations) {
+    SolveConfig config;
+    config.max_iterations = iterations;
+
+    return solve(spot, config);
 }
 }  // namespace river

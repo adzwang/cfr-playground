@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,7 +33,7 @@ struct Hand {
 
 using Range = std::vector<Hand>;
 
-// Accepts "all" or a list such as "AsAh,JsJh:0.5". Returns weakest first.
+// Accepts "all", exact combos and classes such as "TT+,ATs+,AcKd:0.5". Weakest first.
 Range parse_range(std::string_view board, std::string_view range);
 
 // Standard opening sizes, rounded to whole chips, plus the effective all-in.
@@ -61,12 +63,34 @@ struct Strategy {
     std::vector<std::vector<double>> probabilities;  // [action index][hand index]
 };
 
+struct Progress {
+    IterationCount iterations;
+    double exploitability;  // Chips
+    double elapsed_seconds;
+};
+
+enum class Algorithm { CFRPlus, CFR, DCFR };
+
+struct SolveConfig {
+    IterationCount max_iterations = 10000;
+    std::optional<double> target_exploitability;  // Fraction of the starting pot
+    IterationCount evaluation_interval = 100;
+    Algorithm algorithm = Algorithm::CFRPlus;
+    IterationCount averaging_delay = 0;
+    bool linear_averaging = false;
+    bool collect_strategies = true;
+    std::function<void(const Progress&)> on_progress;
+};
+
 struct Result {
+    IterationCount iterations;
+    bool target_reached;
     double oop_ev;          // Expected chips won net of river contributions. IP gets pot - oop_ev.
     double exploitability;  // Mean gain in chips from a unilateral best response
     std::vector<Strategy> strategies;  // One table per nonterminal betting history
 };
 
 // One iteration updates OOP, then IP, across all compatible deals.
+Result solve(const Spot& spot, const SolveConfig& config);
 Result solve(const Spot& spot, IterationCount iterations);
 }  // namespace river

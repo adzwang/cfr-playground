@@ -9,7 +9,10 @@ cc_library(
 cc_library(
     name = "solver",
     srcs = ["cards.cpp", "solver.cpp"],
-    hdrs = ["solver.hpp"],
+    hdrs = [
+        "showdown.hpp",
+        "solver.hpp",
+    ],
     copts = COPTS,
     deps = [":card"],
 )
@@ -30,4 +33,19 @@ cc_test(
         ":card",
         ":solver",
     ],
+)
+
+cc_binary(
+    name = "benchmark",
+    srcs = ["benchmark.cpp"],
+    copts = COPTS,
+    deps = [":solver"],
+)
+
+cc_test(
+    name = "reference_test",
+    size = "small",
+    srcs = ["reference_test.cpp"],
+    copts = COPTS,
+    deps = [":solver"],
 )

@@ -135,42 +135,82 @@ Range parse_range(std::string_view board, std::string_view range) {
         result.push_back({a, b, holdem(cards), weight});
     };
 
+    auto add_class = [&](std::string_view token, double weight) {
+        const bool plus = token.ends_with('+');
+
+        if (plus) token.remove_suffix(1);
+
+        if (token.size() < 2 || token.size() > 3) {
+            throw std::invalid_argument("Expected a hand class or exact combo");
+        }
+
+        const auto high = card_ranks.find(token[0]);
+        const auto low = card_ranks.find(token[1]);
+        const char suits = token.size() == 3 ? token[2] : ' ';
+
+        if (high == card_ranks.npos || low > high ||
+            (token.size() == 3 && (low == high || (suits != 's' && suits != 'o')))) {
+            throw std::invalid_argument("Invalid hand class: " + std::string(token));
+        }
+
+        // TT+ moves both ranks. ATs+ holds the ace fixed and moves the kicker.
+        const bool pair = high == low;
+        const auto last = plus ? (pair ? card_ranks.size() - 1 : high - 1) : low;
+
+        for (auto rank = low; rank <= last; rank++) {
+            for (int first = 0; first < 4; first++) {
+                for (int second = 0; second < 4; second++) {
+                    if (pair && first <= second) continue;
+                    if (suits == 's' && first != second) continue;
+                    if (suits == 'o' && first == second) continue;
+
+                    CardId a = 4 * (pair ? rank : high) + first;
+                    CardId b = 4 * rank + second;
+
+                    if (!used[a] && !used[b]) add(a, b, weight);
+                }
+            }
+        }
+    };
+
     if (range == "all") {
         for (CardId a = 0; a < deck_size; a++) {
             for (CardId b = 0; b < a; b++) {
-                if (!used[a] && !used[b]) {
-                    add(a, b, 1);
-                }
+                if (!used[a] && !used[b]) add(a, b, 1);
             }
         }
     } else {
         while (true) {
             auto end = range.find(',');
             auto token = range.substr(0, end);
-
-            if (token.size() < 4 || (token.size() > 4 && token[4] != ':')) {
-                throw std::invalid_argument("Expected AsKh or AsKh:0.5");
-            }
-
+            auto colon = token.find(':');
             double weight = 1;
 
-            if (token.size() > 4) {
+            if (colon != token.npos) {
                 auto last = token.data() + token.size();
-                auto [ptr, ec] = std::from_chars(token.data() + 5, last, weight);
+                auto [ptr, ec] = std::from_chars(token.data() + colon + 1, last, weight);
 
                 if (ec != std::errc{} || ptr != last || !(weight > 0 && weight <= 1)) {
                     throw std::invalid_argument("Weights must be in (0,1]");
                 }
+
+                token = token.substr(0, colon);
             }
 
-            add(parse_card(token.substr(0, 2)), parse_card(token.substr(2, 2)), weight);
-
-            if (end == range.npos) {
-                break;
+            if (token.size() == 4 && !token.ends_with('+')) {
+                add(parse_card(token.substr(0, 2)), parse_card(token.substr(2, 2)), weight);
+            } else {
+                add_class(token, weight);
             }
+
+            if (end == range.npos) break;
 
             range.remove_prefix(end + 1);
         }
+    }
+
+    if (result.empty()) {
+        throw std::invalid_argument("Range has no combos left on this board");
     }
 
     std::ranges::sort(result, {}, &Hand::rank);

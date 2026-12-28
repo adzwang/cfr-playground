@@ -116,6 +116,90 @@ void blockers() {
     near(result.oop_ev, ev / total);
 }
 
+void range_classes() {
+    check(parse_range(board, "AA").size() == 6, "Pocket pair");
+    check(parse_range(board, "TT+").size() == 27, "Pair ladder with a board blocker");
+    check(parse_range(board, "AK").size() == 16, "All suits");
+    check(parse_range(board, "AKs").size() == 4, "Suited hands");
+    check(parse_range(board, "AKo").size() == 12, "Offsuit hands");
+    check(parse_range(board, "ATs+").size() == 15, "Suited ladder");
+    check(parse_range(board, "AQo+").size() == 24, "Offsuit ladder");
+    check(parse_range(board, "KJ+").size() == 32, "Fixed high rank");
+
+    auto weighted = parse_range(board, "TT+,ATs+,KQs,76s:0.5");
+    check(weighted.size() == 49, "Mixed range with board removal");
+
+    for (const auto& hand : weighted) {
+        near(hand.weight, rank_of(hand.first) == 7 ? 0.5 : 1);
+    }
+
+    invalid([] { parse_range(board, "AA,AsAh"); });
+    invalid([] { parse_range(board, "KK+,AA"); });
+    invalid([] { parse_range(board, "AAs"); });
+    invalid([] { parse_range(board, "KAo"); });
+    invalid([] { parse_range(board, "AKx"); });
+    invalid([] { parse_range(board, "TT+:0"); });
+    invalid([] { parse_range("AcAdAhAs2c", "AA"); });
+}
+
+void convergence() {
+    Spot spot{board, {"QsQh", "AsAh,JsJh"}, 100, 100, {100}};
+    SolveConfig config;
+    config.target_exploitability = 0.001;
+    config.evaluation_interval = 100;
+
+    std::vector<Progress> samples;
+    config.on_progress = [&](const Progress& sample) { samples.push_back(sample); };
+
+    auto result = solve(spot, config);
+
+    check(result.target_reached && result.iterations < config.max_iterations, "Early stop");
+    check(result.exploitability <= 0.1, "Target in pot units");
+    check(samples.size() > 1 && samples.front().exploitability > result.exploitability,
+          "Exploitability improves");
+    near(samples.back().exploitability, result.exploitability);
+    near(solve(spot, result.iterations).oop_ev, result.oop_ev);
+
+    config.target_exploitability = 0;
+    config.averaging_delay = 120;
+    config.max_iterations = 225;
+    config.linear_averaging = true;
+    samples.clear();
+
+    result = solve(spot, config);
+    check(!result.target_reached && result.iterations == 225, "Stop at iteration cap");
+    check(samples.size() == 2 && samples[0].iterations == 200 && samples[1].iterations == 225,
+          "Skip delayed averages and include partial final interval");
+
+    config.evaluation_interval = 0;
+    invalid([&] { solve(spot, config); });
+
+    config = SolveConfig{};
+    config.target_exploitability = -1;
+    invalid([&] { solve(spot, config); });
+
+    config = SolveConfig{};
+    for (auto algorithm : {Algorithm::CFRPlus, Algorithm::CFR, Algorithm::DCFR}) {
+        config.algorithm = algorithm;
+        result = solve(spot, config);
+
+        near(result.oop_ev, 25, 0.02);
+        near(result.exploitability, 0, 0.02);
+    }
+
+    // For an equal-weight polar range and a single all-in, the bluff frequency
+    // is stack / (pot + stack) and the bluff catcher wins half the unbluffed pot.
+    for (Chips stack : {50, 200, 400}) {
+        spot.stack = stack;
+        spot.bets = {stack};
+        auto solved = solve(spot, 20000);
+        const double bluff = double(stack) / (spot.pot + stack);
+
+        near(solved.oop_ev, 0.5 * spot.pot * (1 - bluff), 0.05);
+        near(frequency(solved, "root/check", "JsJh", "bet-" + std::to_string(stack)), bluff, 0.005);
+    }
+}
+
 void bet_sizes() {
     const std::vector<Chips> expected = {25, 33, 50, 67, 75, 100, 125, 150, 200, 300, 400};
 
@@ -242,6 +326,8 @@ int main() {
     card_encoding();
     cards();
     blockers();
+    range_classes();
+    convergence();
     bet_sizes();
     all_in_threshold();
     ip_raises();

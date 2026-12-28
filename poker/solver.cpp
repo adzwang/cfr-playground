@@ -9,8 +9,11 @@
 #include <cstdint>
 #include <deque>
 #include <experimental/simd>
+#include <limits>
+#include <map>
 #include <numeric>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -247,24 +250,41 @@ void showdown(const Range& own_hands, const Range& opponent_hands,
 
 namespace {
 
+// Every decision uses the same slice in all three arrays. The action rows
+// within a decision are contiguous and each contains one entry per hand.
+struct TrainingStorage {
+    Values current_strategy;
+    Values regret_sum;
+    Values strategy_sum;
+
+    explicit TrainingStorage(size_t cells)
+        : current_strategy(cells), regret_sum(cells), strategy_sum(cells) {}
+};
+
+struct MatrixView {
+    std::span<double> entries;
+    size_t hands;
+
+    std::span<double> operator[](size_t action) const {
+        return entries.subspan(action * hands, hands);
+    }
+};
+
 // Each worker reuses these vectors at the same depth across actions and iterations.
 struct Workspace {
-    Matrix strategy;
+    Values strategy;
     Matrix action_util;
     Values next_reach;
     Values totals;
 
     void prepare(size_t actions, size_t hands, size_t own_hands) {
-        if (strategy.size() < actions) {
-            strategy.resize(actions);
-            action_util.resize(actions);
-        }
+        if (action_util.size() < actions) action_util.resize(actions);
+        if (strategy.size() < actions * hands) strategy.resize(actions * hands);
 
         next_reach.resize(hands);
         totals.resize(hands);
 
         for (size_t action = 0; action < actions; action++) {
-            strategy[action].resize(hands);
             action_util[action].resize(own_hands);
         }
     }
@@ -317,7 +337,8 @@ void update_row(const Update& update, size_t hands, const double* action_util,
     }
 }
 
-void normalise(const Values& weights, const Values& totals, double uniform, Values& probabilities) {
+void normalise(std::span<const double> weights, const Values& totals, double uniform,
+               std::span<double> probabilities) {
     namespace simd = std::experimental;
     using Batch = simd::native_simd<double>;
     const size_t hands = totals.size();
@@ -353,10 +374,8 @@ struct Node {
     std::vector<std::string> actions;
     std::vector<Node> children;
 
-    Matrix current_strategy;
+    size_t offset = 0;
     bool strategy_dirty = true;
-    Matrix regret_sum;
-    Matrix strategy_sum;
 
     explicit Node(Player p) : kind(Kind::Decision), player(p) {}
     Node(Kind terminal, double amount) : kind(terminal), player{}, payoff(amount) {}
@@ -366,34 +385,37 @@ struct Node {
         children.push_back(std::move(child));
     }
 
-    void init(const Reach& initial) {
-        if (kind != Kind::Decision) return;
+    // Assign disjoint slices in traversal order before starting the workers.
+    size_t layout(const Reach& initial, size_t next = 0) {
+        if (kind != Kind::Decision) return next;
 
-        const auto num_hands = initial[index_of(player)].size();
+        offset = next;
+        next += actions.size() * initial[index_of(player)].size();
 
         for (auto& child : children) {
-            child.init(initial);
+            next = child.layout(initial, next);
         }
 
-        current_strategy = Matrix(actions.size(), Values(num_hands));
-        regret_sum = Matrix(actions.size(), Values(num_hands));
-        strategy_sum = Matrix(actions.size(), Values(num_hands));
+        return next;
     }
 
-    void policy(bool average, Matrix& strategy, Values& totals) const {
-        const Matrix& weights = average ? strategy_sum : regret_sum;
+    void policy(std::span<const double> weights, auto& strategy, Values& totals) const {
+        const auto hands = totals.size();
         const double uniform = 1.0 / actions.size();
 
         std::ranges::fill(totals, 0.0);
 
-        for (const auto& row : weights) {
-            for (size_t hand = 0; hand < totals.size(); hand++) {
+        for (size_t action = 0; action < actions.size(); action++) {
+            const auto row = weights.subspan(offset + action * hands, hands);
+
+            for (size_t hand = 0; hand < hands; hand++) {
                 totals[hand] += std::max(0.0, row[hand]);
             }
         }
 
         for (size_t action = 0; action < actions.size(); action++) {
-            normalise(weights[action], totals, uniform, strategy[action]);
+            const auto row = weights.subspan(offset + action * hands, hands);
+            normalise(row, totals, uniform, strategy[action]);
         }
     }
 };
@@ -466,14 +488,38 @@ struct BettingTree {
     }
 };
 
-// Estimate the main allocations before expanding "all" or allocating a strategy
-// matrix. Estimate scratch space once per traversal depth, shared by siblings.
-void check_omaha_memory(const Spot& spot, const SolveConfig& config, const Node& root) {
-    const size_t oop = plo::range_size(spot.game, spot.board, spot.ranges[0]);
-    const size_t ip = plo::range_size(spot.game, spot.board, spot.ranges[1]);
+// Keep the selected hands from the memory check. Only "all" has a closed-form
+// count, so defer allocating it until the whole tree fits the budget.
+std::array<plo::Range, 2> prepare_ranges(const Spot& spot, const SolveConfig& config,
+                                         const Node& root) {
     constexpr size_t mib = 1024 * 1024;
+    std::array<plo::Range, 2> ranges;
+    std::array<size_t, 2> counts{};
+
+    // Bound the temporary expansion even for filters matching millions of hands.
+    const size_t budget =
+        std::min(config.omaha_memory_mib, std::numeric_limits<size_t>::max() / mib) * mib;
+    const size_t per_hand = plo::Deals::estimate_bytes(spot.game, 1, 0, 1, false);
+    size_t remaining = budget / per_hand;
+
+    for (size_t p : {0, 1}) {
+        if (spot.ranges[p] == "all") {
+            counts[p] = plo::range_size(spot.game, spot.board, "all");
+        } else {
+            ranges[p] = plo::parse_range(spot.game, spot.board, spot.ranges[p], remaining);
+            counts[p] = ranges[p].size();
+            remaining -= counts[p];
+        }
+    }
+
+    const auto [oop, ip] = counts;
     const size_t threads = std::min(config.threads, root.actions.size());
     size_t bytes = plo::Deals::estimate_bytes(spot.game, oop, ip, threads, config.suit_isomorphism);
+
+    if (config.suit_isomorphism && config.collect_strategies) {
+        bytes +=
+            (oop + ip) * (sizeof(std::pair<std::uint64_t, std::string>) + sizeof(std::uint64_t));
+    }
 
     std::vector<size_t> scratch;
 
@@ -512,6 +558,14 @@ void check_omaha_memory(const Spot& spot, const SolveConfig& config, const Node&
             std::to_string(config.omaha_memory_mib) +
             " MiB budget. Narrow ranges, simplify the tree or adjust --memory-mib.");
     }
+
+    for (size_t p : {0, 1}) {
+        if (spot.ranges[p] == "all") {
+            ranges[p] = plo::parse_range(spot.game, spot.board, "all");
+        }
+    }
+
+    return ranges;
 }
 
 template <typename GameDeals>
@@ -523,12 +577,16 @@ struct Tree {
     };
 
     GameDeals deals;
+    TrainingStorage storage;
     Values root_util;
     std::vector<Worker> workers;
     RootWorkers pool;
 
-    Tree(const Spot& spot, const SolveConfig& config, size_t threads)
-        : deals(spot, config), workers(threads), pool(threads) {}
+    Tree(Node& root, GameDeals&& game_deals, size_t threads)
+        : deals(std::move(game_deals)),
+          storage(root.layout(deals.initial)),
+          workers(threads),
+          pool(threads) {}
 
     enum class Mode { Train, Average, BestResponse };
 
@@ -559,18 +617,24 @@ struct Tree {
 
         // Alternating traversals use a policy twice between regret updates.
         // Best responses read the average without overwriting the training cache.
-        if (mode != Mode::Train) {
-            node.policy(true, work.strategy, work.totals);
-        } else if (node.strategy_dirty) {
-            node.policy(false, node.current_strategy, work.totals);
-            node.strategy_dirty = false;
+        MatrixView policy{work.strategy, reach.size()};
+
+        if (mode == Mode::Train) {
+            policy.entries = std::span(storage.current_strategy)
+                                 .subspan(node.offset, num_actions * reach.size());
+
+            if (node.strategy_dirty) {
+                node.policy(storage.regret_sum, policy, work.totals);
+                node.strategy_dirty = false;
+            }
+        } else {
+            node.policy(storage.strategy_sum, policy, work.totals);
         }
 
-        const auto& policy = mode == Mode::Train ? node.current_strategy : work.strategy;
         std::ranges::fill(node_util, 0.0);
 
         auto visit = [&](size_t action, Worker& owner, Values& next) {
-            const auto& strategy = policy[action];
+            const auto strategy = policy[action];
 
             for (size_t hand = 0; hand < reach.size(); hand++) {
                 next[hand] = reach[hand] * strategy[hand];
@@ -595,7 +659,7 @@ struct Tree {
         for (size_t action = 0; action < num_actions; action++) {
             if (!parallel) visit(action, worker, work.next_reach);
 
-            const auto& strategy = policy[action];
+            const auto strategy = policy[action];
             const auto& action_util = work.action_util[action];
 
             for (size_t hand = 0; hand < node_util.size(); hand++) {
@@ -616,9 +680,10 @@ struct Tree {
         node.strategy_dirty = true;
 
         for (size_t action = 0; action < num_actions; action++) {
+            const size_t row = node.offset + action * node_util.size();
             update_row(*update, node_util.size(), work.action_util[action].data(), node_util.data(),
-                       own_reach.data(), policy[action].data(), node.regret_sum[action].data(),
-                       node.strategy_sum[action].data());
+                       own_reach.data(), policy[action].data(), storage.regret_sum.data() + row,
+                       storage.strategy_sum.data() + row);
         }
     }
 
@@ -639,16 +704,17 @@ struct Tree {
 
         Values totals(deals.initial[index_of(node.player)].size());
         Strategy s{history, node.player, node.actions, {}, Matrix(node.actions.size(), totals)};
-        node.policy(true, s.probabilities, totals);
+        node.policy(storage.strategy_sum, s.probabilities, totals);
 
         if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
             deals.expand_strategy(s);
         }
 
-        s.hands.reserve(deals.hands[index_of(node.player)].size());
-
-        for (auto& h : deals.hands[index_of(node.player)]) {
-            s.hands.push_back(h.name());
+        // Canonical solutions get their original hand names in SuitMapping::restore.
+        if (result.stats.canonical_board.empty()) {
+            s.hands.reserve(deals.hands[index_of(node.player)].size());
+            for (const auto& h : deals.hands[index_of(node.player)])
+                s.hands.push_back(h.name());
         }
 
         result.strategies.push_back(std::move(s));
@@ -660,12 +726,11 @@ struct Tree {
 };
 
 template <typename GameDeals>
-Result train(const Spot& spot, const SolveConfig& config, Node& root) {
+Result train(const Spot& spot, const SolveConfig& config, Node& root, GameDeals&& deals,
+             std::chrono::steady_clock::time_point start) {
     using Clock = std::chrono::steady_clock;
-    const auto start = Clock::now();
 
-    Tree<GameDeals> tree(spot, config, std::min(config.threads, root.actions.size()));
-    root.init(tree.deals.initial);
+    Tree<GameDeals> tree(root, std::move(deals), std::min(config.threads, root.actions.size()));
 
     using Mode = typename Tree<GameDeals>::Mode;
 
@@ -679,6 +744,7 @@ Result train(const Spot& spot, const SolveConfig& config, Node& root) {
 
     if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
         result.stats.blocker_slots = tree.deals.slot_count();
+        if (config.suit_isomorphism) result.stats.canonical_board = spot.board;
     }
 
     const auto training_start = Clock::now();
@@ -754,7 +820,30 @@ std::vector<Chips> standard_bets(Chips pot, Chips stack, Game game) {
     return bets;
 }
 
-Result solve(const Spot& spot, const SolveConfig& config) {
+namespace {
+
+// A batch shares one SolveConfig. The rest of the game must match exactly,
+// including combo weights, action order and the raise menu.
+struct BatchKey {
+    Game game;
+    std::string board;
+    Chips pot;
+    Chips stack;
+    std::vector<Chips> bets;
+    std::vector<double> raises;
+    std::array<std::vector<std::pair<std::uint64_t, double>>, 2> ranges;
+
+    auto operator<=>(const BatchKey&) const = default;
+};
+
+struct Batch {
+    std::map<BatchKey, size_t> solved;
+    std::vector<Result> results;
+    std::vector<plo::SuitMapping> mappings;
+};
+
+Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& mapping,
+                 Batch* batch) {
     if (config.threads == 0) throw std::invalid_argument("Expected at least one thread");
 
     if (config.evaluation_interval <= 0 || config.averaging_delay < 0 ||
@@ -796,15 +885,75 @@ Result solve(const Spot& spot, const SolveConfig& config) {
         }
     }
 
+    const auto start = std::chrono::steady_clock::now();
     auto root = BettingTree(spot).open(OOP);
 
     if (spot.game == Game::NLH) {
-        return train<Deals>(spot, config, root);
+        return train(spot, config, root, Deals(spot, config), start);
     }
 
-    check_omaha_memory(spot, config, root);
+    auto ranges = prepare_ranges(spot, config, root);
+    if (!config.suit_isomorphism)
+        return train(spot, config, root, plo::Deals(spot, config, std::move(ranges)), start);
 
-    return train<plo::Deals>(spot, config, root);
+    Spot canonical = spot;
+    canonical.board = mapping.canonicalise(spot.board, ranges, config.collect_strategies);
+
+    if (batch) {
+        BatchKey key{spot.game, canonical.board,  spot.pot, spot.stack,
+                     spot.bets, spot.ip_raise_to, {}};
+        for (int p : {0, 1}) {
+            key.ranges[p].reserve(ranges[p].size());
+            for (const auto& hand : ranges[p])
+                key.ranges[p].emplace_back(hand.mask(), hand.weight);
+        }
+
+        const auto [entry, inserted] =
+            batch->solved.try_emplace(std::move(key), batch->results.size());
+        if (!inserted) {
+            mapping.columns = batch->mappings[entry->second].columns;
+            Result reused = batch->results[entry->second];
+            reused.stats.reused = true;
+            reused.stats.iteration_seconds = 0;
+            return reused;
+        }
+    }
+
+    plo::Deals deals(canonical, config, std::move(ranges));
+    if (config.collect_strategies) {
+        for (int p : {0, 1}) {
+            mapping.columns[p].reserve(deals.hands[p].size());
+            for (const auto& hand : deals.hands[p])
+                mapping.columns[p].push_back(hand.mask());
+        }
+    }
+    return train(canonical, config, root, std::move(deals), start);
+}
+
+}  // namespace
+
+Result solve(const Spot& spot, const SolveConfig& config) {
+    plo::SuitMapping mapping;
+    auto result = solve_one(spot, config, mapping, nullptr);
+    if (!result.stats.canonical_board.empty()) mapping.restore(result);
+    return result;
+}
+
+std::vector<Result> solve_batch(std::span<const Spot> spots, const SolveConfig& config) {
+    Batch batch;
+    batch.results.reserve(spots.size());
+    batch.mappings.resize(spots.size());
+
+    for (size_t i = 0; i < spots.size(); i++)
+        batch.results.push_back(solve_one(spots[i], config, batch.mappings[i], &batch));
+
+    // Keep shared results in canonical suits until the last possible reuse.
+    for (size_t i = 0; i < spots.size(); i++) {
+        if (!batch.results[i].stats.canonical_board.empty())
+            batch.mappings[i].restore(batch.results[i]);
+    }
+
+    return std::move(batch.results);
 }
 
 Result solve(const Spot& spot, IterationCount iterations) {

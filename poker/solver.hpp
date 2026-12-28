@@ -3,6 +3,7 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -86,7 +87,7 @@ struct SolveConfig {
     bool collect_strategies = true;
     std::function<void(const Progress&)> on_progress;
     size_t threads = 1;             // Includes the calling thread, bounded by the root action count
-    bool suit_isomorphism = false;  // PLO only, requires exact board and range symmetry
+    bool suit_isomorphism = false;  // PLO only, canonicalise suits and group equivalent hands
     bool sparse_reach = false;      // PLO terminal shortcut for very few live opponent hands
     size_t omaha_memory_mib = 2048;  // Budget for the estimated dense solve size
 };
@@ -97,6 +98,8 @@ struct SolveStats {
     std::array<size_t, 2> policy_rows{};  // Private hands after any suit grouping
     size_t blocker_slots = 0;
     double iteration_seconds = 0;  // Training loop including best-response checkpoints
+    std::string canonical_board;   // Set when PLO suit isomorphism is enabled
+    bool reused = false;           // An earlier spot in this batch supplied the solution
 };
 
 struct Result {
@@ -111,4 +114,8 @@ struct Result {
 // One iteration updates OOP, then IP, across all compatible deals.
 Result solve(const Spot& spot, const SolveConfig& config);
 Result solve(const Spot& spot, IterationCount iterations);
+
+// In input order. With suit isomorphism enabled, equivalent Omaha spots
+// share one training run within this call. Progress reports training only.
+std::vector<Result> solve_batch(std::span<const Spot> spots, const SolveConfig& config);
 }  // namespace river

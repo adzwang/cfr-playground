@@ -143,8 +143,15 @@ makes the pot P + 2B. A pot-sized raise brings your total contribution to
 
 ## Implementation and scale
 
-* [omaha_range.cpp](omaha_range.cpp) compiles the range filters and enumerates available
-  hole cards. Exact lists bypass the scan of all board-compatible hands.
+* [omaha_range.cpp](omaha_range.cpp) expands a range expression into weighted
+  hole-card combinations. For `rundown&ss` in PLO6, it starts with nine
+  possible rank sequences, including the ace-low run. It skips card choices
+  that cannot complete one of those sequences, excludes board cards and
+  checks suitedness on the completed hands. Exact lists bypass enumeration.
+  A suit-only alternative such as `ds` still requires a full scan.
+  The solver keeps the filtered hands from the memory check for training.
+  For `all` it computes the count directly and delays expansion until the
+  estimated memory fits the budget.
 * [omaha_cards.cpp](omaha_cards.cpp) caches the best of ten board triples for each pair
   of hole cards. A PLO6 hand needs 15 pair lookups. The evaluator follows
   the [two-hole-card and three-board-card rule](https://www.pokerstars.com/poker/learn/news/pot-limit-6-card-omaha-now-running-on-pokerstars/).
@@ -152,7 +159,15 @@ makes the pot P + 2B. A pot-sized raise brings your total contribution to
   To find compatible mass, start with total reach, subtract the single-card
   masses, add back pairs, subtract triples and continue through the full
   hand. Two shared cards give a multiplier of 1 − 2 + 1 = 0. Two sorted
-  sweeps count wins and losses, with ties excluded from both.
+  sweeps count wins and losses, with ties excluded from both. During setup,
+  a temporary hash table assigns integer IDs to subsets. Its nodes share
+  an arena released after construction. Training uses the precomputed IDs
+  to update a flat array of reach weights for each worker.
+  `add_opponent_hand` counts one opponent hand in the current sweep.
+  `compatible_weight` then queries the table for a specific hand of ours.
+  Neither function divides by the remaining weight. If an opponent combo
+  with reach 0.25 shares both As and Ks with us, it contributes
+  0.25 − 0.25 − 0.25 + 0.25 = 0 to our compatible weight.
 * [solver.cpp](solver.cpp) shares the betting tree, SIMD policy
   normalisation, CFR updates and best-response traversal with NLH.
   In C++, set `Spot::game` and pass the same game to `standard_bets`.
@@ -188,8 +203,10 @@ bazel run //poker:river -- --game=plo6 AcKc8c7c2c 'rundown&ss' 'rundown&ts' \
 * Only subsets present in both ranges need blocker slots. `--stats` prints
   this count, the number of hands and representatives by seat, actual
   threads and elapsed training loop seconds to stderr.
-* `--isomorphism` shares policies and regrets across hands related by a suit
-  permutation preserving the board and both ranges, including weights.
+* `--isomorphism` canonicalises the board and both weighted ranges.
+  `--stats` prints the canonical board. Within a spot, the solver shares
+  policies and regrets across hands related by a suit permutation
+  preserving the board and both ranges, including weights.
   At terminals the solver restores individual opponent reaches to account
   for partial blocking. Output still lists every combo. The memory estimate
   uses the original hand counts before grouping.
@@ -199,6 +216,37 @@ bazel run //poker:river -- --game=plo6 AcKc8c7c2c 'rundown&ss' 'rundown&ts' \
   additions and can change later CFR updates. The default uses dense sweeps.
 * All modes use double precision. `--full-precision` prints 17 significant
   digits so a separate program can replay the strategy.
+
+### Suit isomorphism across river spots
+
+The 24 ways to rename suits generate an **orbit** of equivalent spots.
+The solver picks the smallest board bit mask, breaking ties by comparing
+the sorted (hand mask, weight) pairs for OOP and then IP. The **stabiliser**
+consists of the permutations that leave the spot unchanged. On five clubs
+with suit-symmetric ranges, all six ways to permute the other three suits
+belong to the stabiliser.
+
+In C++, use one batch to train equivalent PLO spots once.
+
+```cpp
+river::Spot first{"AcKd8c7h2c", {"rundown&ss", "rundown&ts"}, 100, 400, {100}};
+first.game = river::Game::PLO6;
+auto second = first;
+second.board = "AdKc8d7s2d";
+
+river::SolveConfig config;
+config.suit_isomorphism = true;
+config.max_iterations = 40;
+auto results = river::solve_batch(std::array{first, second}, config);
+// results[1].stats.reused is true. Each table uses its input's suits.
+```
+
+The game, canonical board, both weighted ranges, pot, stack, opening bets
+and raise menu must match. Each batch shares a single solve configuration.
+Progress callbacks run only during actual training. Keys and results are
+held in memory for the batch, and the memory estimate applies per solve.
+Separate CLI runs do independent work. This river solver treats the board
+as a set and relies on the input weights to capture earlier street actions.
 
 ### Independent strategy replay
 

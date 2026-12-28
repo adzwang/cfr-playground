@@ -258,7 +258,9 @@ int main(int argc, char** argv) try {
         std::cerr << "threads=" << info.threads << " hands=" << info.hands[0] << ","
                   << info.hands[1] << " representatives=" << info.policy_rows[0] << ","
                   << info.policy_rows[1] << " slots=" << info.blocker_slots
-                  << " iteration_seconds=" << info.iteration_seconds << '\n';
+                  << " iteration_seconds=" << info.iteration_seconds;
+        if (!info.canonical_board.empty()) std::cerr << " canonical_board=" << info.canonical_board;
+        std::cerr << '\n';
     }
 
     if (spot.game == Game::PLO4) std::cout << "PLO4 | ";

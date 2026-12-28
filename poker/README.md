@@ -220,6 +220,11 @@ every pair. This bound applies to one showdown evaluation.
   Each traversal handles a vector of hands. At showdown, two passes over
   sorted hands count weaker and stronger opponent hands, subtracting blocked
   cards. Ties have zero value relative to half the starting pot.
+* Training uses three flat arrays across the tree for current strategies,
+  cumulative regrets and accumulated strategies. Each decision owns the
+  same slice in each array. Its row for action `a` starts at
+  `node.offset + a * hand_count`, where `hand_count` belongs to the acting
+  player. Returned strategies still use `probabilities[action][hand]`.
 * Reported strategies are averages weighted by each player's own reach.
   EV includes the share of the starting pot and deducts river contributions.
   Exploitability is the mean of both players' gains from switching to a best

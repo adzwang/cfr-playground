@@ -73,6 +73,60 @@ TEST(OmahaRanges, OverlappingRulesUseMaximumWeight) {
     EXPECT_EQ(overridden, 1);
 }
 
+TEST(OmahaRanges, RankPlanningPreservesUnionsAndWeights) {
+    // A wheel, broadway, a repeated rank, and an exact combo outside every class.
+    const auto hands =
+        plo::parse_range(Game::PLO4, board, "rundown&ds:0.25,AA&!AAA:0.5,AsKsQhJh:0.75,JsJhJdJc");
+
+    auto weight = [&](std::string_view text) {
+        std::uint64_t mask = 0;
+        for (size_t i = 0; i < text.size(); i += 2) {
+            mask |= 1ULL << parse_card(text.substr(i, 2));
+        }
+
+        for (const auto& hand : hands) {
+            if (hand.mask() == mask) return hand.weight;
+        }
+
+        return 0.0;
+    };
+
+    EXPECT_EQ(weight("As2s3h4h"), 0.25);
+    EXPECT_EQ(weight("AsKsQhJh"), 0.75);
+    EXPECT_EQ(weight("AsAh3s4h"), 0.5);
+    EXPECT_EQ(weight("AsAhAc4h"), 0);
+    EXPECT_EQ(weight("JsJhJdJc"), 1);
+    EXPECT_EQ(weight("AsKsQh9h"), 0);
+
+    // A suit-only alternative makes any rank prefix possible.
+    EXPECT_EQ(plo::range_size(Game::PLO4, board, "AA,rainbow"),
+              plo::range_size(Game::PLO4, board, "AA") +
+                  plo::range_size(Game::PLO4, board, "rainbow&!AA"));
+}
+
+TEST(OmahaRanges, SixCardRunsIncludeBothAceEndpoints) {
+    // With all four suits available, a six-rank run has
+    // 4 choices of absent suit and 6! / (2! 2! 2!) suit assignments.
+    const auto game = Game::PLO6;
+    constexpr auto no_sevens = "7c7d7h7s8c";
+    EXPECT_EQ(plo::range_size(game, no_sevens, "A23456&rundown&ts"), 360u);
+    EXPECT_EQ(plo::range_size(game, no_sevens, "9TJQKA&rundown&ts"), 360u);
+    // All other runs contain a seven, except 89TJQK which loses a quarter to 8c.
+    EXPECT_EQ(plo::range_size(game, no_sevens, "rundown&ts"), 360u + 270 + 360);
+    EXPECT_EQ(plo::range_size(game, no_sevens, "rundown&KA2345"), 0u);
+}
+
+TEST(OmahaRanges, BoundedExpansionRejectsOversizedFilters) {
+    EXPECT_EQ(plo::parse_range(Game::PLO4, board, "AKQJ&ds", 36).size(), 36u);
+    EXPECT_THROW(plo::parse_range(Game::PLO4, board, "AKQJ&ds", 35), std::invalid_argument);
+
+    Spot spot{board, {"AA", "KK"}, 100, 400, {100}};
+    spot.game = Game::PLO6;
+    SolveConfig config;
+    config.omaha_memory_mib = 1;
+    EXPECT_THROW(solve(spot, config), std::invalid_argument);
+}
+
 TEST(OmahaRanges, DoubleSuitedShapes) {
     // The board leaves all four suits of A, K, Q, J, 9 and 5 available.
     auto count = [](std::string_view text) { return plo::range_size(Game::PLO6, board, text); };
@@ -210,6 +264,27 @@ TEST_P(Omaha, ExactlyTwoHoleCards) {
     low_cards.resize(2 * (plo::hole_count(game) - 2));
 
     EXPECT_EQ(rank(low_cards + "9c8c"), rank("9c8c" + low_cards)) << "Last two cards can play";
+}
+
+TEST(OmahaBlockers, TwoSharedCardsRemoveTheOpponentWeightOnce) {
+    Spot spot{board, {"AsKsThTd,AhKhTsTh", "AsKsQhJh:0.25,9c9d7h3s:0.125"}, 100, 100, {100}};
+    spot.game = Game::PLO4;
+    plo::Deals deals(spot);
+    plo::Deals::Scratch scratch;
+    std::vector<double> values(2);
+
+    // Only As, Ks and AsKs appear in both ranges. Each gets the same 0.25.
+    deals.fold(Player::OOP, deals.initial[1], 1, values, scratch);
+    EXPECT_EQ(scratch.total_weight, 0.375);
+    EXPECT_EQ(scratch.weight_by_subset, std::vector<double>(3, 0.25));
+
+    // Both full houses beat both opponent hands. The second opponent is
+    // always available, so its contribution stays 80 * 0.125 = 10 chips.
+    deals.showdown(Player::OOP, deals.initial[1], 80, values, scratch);
+    for (size_t i = 0; i < values.size(); i++) {
+        const bool blocks = deals.hands[0][i].name() == "AsKsThTd";
+        EXPECT_EQ(values[i], blocks ? 10 : 30);
+    }
 }
 
 TEST_P(Omaha, BlockersMatchEnumeration) {
@@ -355,6 +430,97 @@ TEST(OmahaExecution, SuitGroupingRequiresBothWeightedRanges) {
     spot.ranges[1] = "AsTs9s8s,AhTh9h8h:0.9,5d4d3d2d";
     const auto asymmetric = solve(spot, config);
     EXPECT_EQ(asymmetric.stats.policy_rows, asymmetric.stats.hands);
+}
+
+TEST(OmahaExecution, CanonicalBoardAcrossDifferentRiverSpots) {
+    Spot first{"AcKd8c7h2c", {"rundown&ss", "rundown&ts"}, 100, 100, {100}};
+    first.game = Game::PLO6;
+    auto second = first;
+    second.board = "AdKc8d7s2d";
+    auto different_bet = second;
+    different_bet.bets = {50};
+
+    SolveConfig config;
+    config.suit_isomorphism = true;
+    config.collect_strategies = false;
+    config.max_iterations = 3;
+
+    const auto a = solve(first, config);
+    const auto b = solve(second, config);
+    EXPECT_EQ(a.stats.canonical_board, first.board);
+    EXPECT_EQ(a.stats.canonical_board, b.stats.canonical_board);
+    EXPECT_EQ(a.stats.policy_rows, a.stats.hands);
+    EXPECT_EQ(a.oop_ev, b.oop_ev);
+    EXPECT_EQ(a.exploitability, b.exploitability);
+
+    int checkpoints = 0;
+    config.evaluation_interval = config.max_iterations;
+    config.on_progress = [&](const Progress&) { checkpoints++; };
+    const auto results = solve_batch(std::array{first, different_bet, second}, config);
+    ASSERT_EQ(results.size(), 3u);
+    EXPECT_EQ(checkpoints, 2);
+    EXPECT_FALSE(results[0].stats.reused);
+    EXPECT_FALSE(results[1].stats.reused);
+    EXPECT_TRUE(results[2].stats.reused);
+    EXPECT_EQ(results[2].oop_ev, a.oop_ev);
+    EXPECT_TRUE(results[2].strategies.empty());
+}
+
+TEST(OmahaExecution, AllSuitPermutationsRestoreWeightedCombosAndActions) {
+    // Hearts and spades can be swapped on this board. IP's weights break
+    // the tie. AsAh5dQd conflicts with every IP hand and must stay omitted.
+    Spot spot{"AcKc8d7d2c",
+              {"AsKsQsJs,AhKhQhJh,9c9d6c6d,AsAh5dQd", "AsTs9s8s,AhTh9h8h:0.75,5d4d3d2d"},
+              100,
+              100,
+              {50}};
+    spot.game = Game::PLO4;
+
+    std::vector<Spot> spots;
+    std::string suits = "cdhs";
+    do {
+        auto renamed = spot;
+        for (auto* text : {&renamed.board, &renamed.ranges[0], &renamed.ranges[1]}) {
+            for (char& ch : *text) {
+                const auto index = card_suits.find(ch);
+                if (index != card_suits.npos) ch = suits[index];
+            }
+        }
+        spots.push_back(renamed);
+    } while (std::ranges::next_permutation(suits).found);
+
+    auto changed = spot;
+    changed.ranges[1] = "AsTs9s8s,AhTh9h8h:0.5,5d4d3d2d";
+    spots.push_back(changed);
+
+    SolveConfig config;
+    config.suit_isomorphism = true;
+    config.max_iterations = 5;
+    const auto results = solve_batch(spots, config);
+    ASSERT_EQ(results.size(), 25u);
+
+    config.suit_isomorphism = false;
+    for (size_t i = 0; i < spots.size(); i++) {
+        SCOPED_TRACE(i);
+        const auto& actual = results[i];
+        EXPECT_EQ(actual.stats.reused, i > 0 && i < 24);
+        EXPECT_EQ(actual.stats.hands[0], 3u);
+        EXPECT_EQ(actual.stats.policy_rows, actual.stats.hands);
+
+        const auto expected = solve(spots[i], config);
+        EXPECT_NEAR(actual.oop_ev, expected.oop_ev, 1e-9);
+        ASSERT_EQ(actual.strategies.size(), expected.strategies.size());
+        for (size_t j = 0; j < expected.strategies.size(); j++) {
+            const auto& a = actual.strategies[j];
+            const auto& b = expected.strategies[j];
+            ASSERT_EQ(a.hands, b.hands);
+            ASSERT_EQ(a.actions, b.actions);
+            for (size_t action = 0; action < a.actions.size(); action++) {
+                for (size_t h = 0; h < a.hands.size(); h++)
+                    EXPECT_NEAR(a.probabilities[action][h], b.probabilities[action][h], 1e-9);
+            }
+        }
+    }
 }
 
 TEST(OmahaExecution, SparseLeavesAgreeWithDenseSweeps) {

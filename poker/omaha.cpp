@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <memory_resource>
 #include <numeric>
 #include <stdexcept>
 #include <unordered_map>
@@ -48,10 +49,14 @@ size_t Deals::estimate_bytes(Game game, size_t oop, size_t ip, size_t threads,
     return (oop + ip) * per_hand + slots * (48 + threads * sizeof(double)) + grouping;
 }
 
-Deals::Deals(const Spot& spot, const SolveConfig& config) : sparse(config.sparse_reach) {
-    for (int p : {0, 1}) {
-        hands[p] = parse_range(spot.game, spot.board, spot.ranges[p]);
-    }
+Deals::Deals(const Spot& spot, const SolveConfig& config)
+    : Deals(spot, config,
+            {parse_range(spot.game, spot.board, spot.ranges[0]),
+             parse_range(spot.game, spot.board, spot.ranges[1])}) {}
+
+Deals::Deals(const Spot& spot, const SolveConfig& config, std::array<Range, 2> ranges)
+    : hands(std::move(ranges)), sparse(config.sparse_reach) {
+    if (hands[0].empty() || hands[1].empty()) throw std::invalid_argument("Empty Omaha range");
 
     build_blockers();
     Scratch scratch;
@@ -62,14 +67,14 @@ Deals::Deals(const Spot& spot, const SolveConfig& config) : sparse(config.sparse
         scratch.reset(slots);
 
         for (size_t j = 0; j < hands[1 - p].size(); j++) {
-            add(1 - p, j, 1, scratch);
+            add_opponent_hand(1 - p, j, 1, scratch);
         }
 
         initial[p].reserve(hands[p].size());
         size_t kept = 0;
 
         for (size_t i = 0; i < hands[p].size(); i++) {
-            if (compatible(p, blockers[p].rows[i], scratch) == 0) continue;
+            if (compatible_weight(p, blockers[p].rows[i], scratch) == 0) continue;
 
             initial[p].push_back(hands[p][i].weight);
             hands[p][kept] = hands[p][i];
@@ -97,7 +102,9 @@ void Deals::build_blockers() {
     // Build the dictionary from the smaller range. The hot path only uses indices.
     const int small = hands[0].size() <= hands[1].size() ? 0 : 1;
     const int cards = hands[small].front().count;
-    std::unordered_map<std::uint64_t, unsigned> dictionary;
+    // All dictionary entries die together. Allocate their nodes in chunks.
+    std::pmr::monotonic_buffer_resource arena;
+    std::pmr::unordered_map<std::uint64_t, unsigned> dictionary(&arena);
     dictionary.reserve(slot_bound(cards, hands[small].size()));
 
     // First give every subset in the smaller range a temporary ID. Allocate
@@ -173,36 +180,42 @@ void Deals::build_blockers() {
 }
 
 void Deals::Scratch::reset(size_t slots) {
-    total = 0;
-    mass.assign(slots, 0.0);
+    total_weight = 0;
+    weight_by_subset.assign(slots, 0.0);
 }
 
-void Deals::add(int player, size_t index, double weight, Scratch& scratch) const {
+// Include one opponent combo in the current sweep. Its weight contributes
+// once to the total and once to each tracked subset of its cards. For example,
+// AsKsQhJh adds its weight to As, Ks and AsKs (among others). compatible_weight()
+// uses those three entries to remove a combo sharing As and Ks exactly once.
+// Setup passes 1 to count legal deals. At a leaf the weight is opponent reach.
+void Deals::add_opponent_hand(int opponent, size_t hand, double weight, Scratch& scratch) const {
     if (weight == 0) return;
 
-    const auto& table = blockers[player];
-    const auto& row = table.rows[index];
+    const auto& table = blockers[opponent];
+    const auto& row = table.rows[hand];
 
-    scratch.total += weight;
+    scratch.total_weight += weight;
 
     for (unsigned i = row.begin; i < row.end; i++) {
-        scratch.mass[table.ids[i]] += weight;
+        const auto subset = table.ids[i];
+        scratch.weight_by_subset[subset] += weight;
     }
 }
 
-double Deals::compatible(int player, const Row& row, const Scratch& scratch) const {
-    if (scratch.total == 0) return 0;
+double Deals::compatible_weight(int player, const Row& row, const Scratch& scratch) const {
+    if (scratch.total_weight == 0) return 0;
 
     const auto& ids = blockers[player].ids;
-    double result = scratch.total;
+    double result = scratch.total_weight;
 
     // With k shared cards the contribution is (1 - 1)^k, zero for every k > 0.
     for (unsigned i = row.begin; i < row.even; i++) {
-        result -= scratch.mass[ids[i]];
+        result -= scratch.weight_by_subset[ids[i]];
     }
 
     for (unsigned i = row.even; i < row.end; i++) {
-        result += scratch.mass[ids[i]];
+        result += scratch.weight_by_subset[ids[i]];
     }
 
     return std::max(0.0, result);
@@ -273,11 +286,11 @@ void Deals::fold(Player player, std::span<const double> reach, double payoff,
     scratch.reset(slots);
 
     for (size_t j = 0; j < reach.size(); j++) {
-        add(1 - p, j, reach[j], scratch);
+        add_opponent_hand(1 - p, j, reach[j], scratch);
     }
 
     for (size_t i = 0; i < values.size(); i++) {
-        values[i] = payoff * compatible(p, own_row(p, i), scratch);
+        values[i] = payoff * compatible_weight(p, own_row(p, i), scratch);
     }
 }
 
@@ -297,11 +310,11 @@ void Deals::showdown(Player player, std::span<const double> reach, double stake,
         const auto& own = own_row(p, i);
 
         while (j < opponents.size() && opponents[j].rank < own.rank) {
-            add(1 - p, j, reach[j], scratch);
+            add_opponent_hand(1 - p, j, reach[j], scratch);
             j++;
         }
 
-        values[i] = stake * compatible(p, own, scratch);
+        values[i] = stake * compatible_weight(p, own, scratch);
     }
 
     scratch.reset(slots);
@@ -312,10 +325,10 @@ void Deals::showdown(Player player, std::span<const double> reach, double stake,
 
         while (j > 0 && opponents[j - 1].rank > own.rank) {
             j--;
-            add(1 - p, j, reach[j], scratch);
+            add_opponent_hand(1 - p, j, reach[j], scratch);
         }
 
-        values[i] -= stake * compatible(p, own, scratch);
+        values[i] -= stake * compatible_weight(p, own, scratch);
     }
 }
 

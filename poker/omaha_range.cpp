@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <bit>
 #include <charconv>
+#include <cstddef>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 
 namespace river::plo {
@@ -243,6 +245,34 @@ Filter parse_filter(std::string_view text, int count) {
 struct Rule {
     std::vector<Filter> filters;
     double weight;
+    size_t rank_filters = 0;
+    bool needs_rundown = false;
+    bool requires_ranks = false;
+
+    void add(std::string_view text, int count) {
+        auto filter = parse_filter(text, count);
+        if (text == "rundown") needs_rundown = true;
+        const bool negated = text.starts_with('!');
+        if (negated) text.remove_prefix(1);
+
+        // Only these predicates can reject a whole rank layout before
+        // assigning suits. Keep them at the front, including negations.
+        if (text == "rundown" || text.starts_with("side<=") || card_ranks.contains(text.front())) {
+            if (!negated) requires_ranks = true;
+            filters.insert(filters.begin() + rank_filters, std::move(filter));
+            rank_filters++;
+        } else {
+            filters.push_back(std::move(filter));
+        }
+    }
+
+    bool accepts_ranks(const Features& hand) const {
+        for (size_t i = 0; i < rank_filters; i++) {
+            if (!filters[i](hand)) return false;
+        }
+
+        return true;
+    }
 
     bool matches(const Features& hand) const {
         for (const auto& filter : filters) {
@@ -301,7 +331,7 @@ struct Selection {
 
                 while (true) {
                     const auto split = token.find('&');
-                    rule.filters.push_back(parse_filter(token.substr(0, split), count));
+                    rule.add(token.substr(0, split), count);
 
                     if (split == token.npos) break;
 
@@ -335,9 +365,104 @@ struct Selection {
     }
 };
 
+// A prefix tree of allowed rank sequences. Walking it in card-ID order
+// preserves the previous combo order, including ties in the showdown sort.
+// A zero child means this prefix cannot lead to a matching hand.
+class RankPlan {
+public:
+    explicit RankPlan(const Selection& selection, int count) {
+        // An unrestricted alternative (e.g. "ds") needs every rank layout.
+        for (const auto& rule : selection.rules) {
+            if (!rule.requires_ranks) return;
+        }
+
+        children.emplace_back();
+
+        for (const auto& [mask, exact] : selection.exact) {
+            Hand sorted;
+            auto remaining = mask;
+
+            while (remaining) {
+                sorted.cards.at(sorted.count++) = std::countr_zero(remaining);
+                remaining &= remaining - 1;
+            }
+
+            insert(sorted);
+        }
+
+        Hand layout;
+        layout.count = count;
+
+        if (std::ranges::all_of(selection.rules, &Rule::needs_rundown)) {
+            // Consecutive ranks with the ace high, plus the ace-low wheel.
+            for (int low = 2; low + count - 1 <= 14; low++) {
+                for (int i = 0; i < count; i++)
+                    layout.cards.at(i) = 4 * (low + i - 2);
+                accept(layout, selection);
+            }
+
+            for (int i = 0; i < count - 1; i++)
+                layout.cards.at(i) = 4 * i;
+            layout.cards.at(count - 1) = parse_card("Ac");
+            accept(layout, selection);
+            return;
+        }
+
+        // Even for PLO6 there are at most C(18, 6) = 18,564 layouts.
+        auto enumerate = [&](auto& self, int position, int first) -> void {
+            if (position == count) {
+                accept(layout, selection);
+                return;
+            }
+
+            for (int rank = first; rank <= 14; rank++) {
+                layout.cards.at(position) = 4 * (rank - 2);
+                self(self, position + 1, rank);
+            }
+        };
+
+        enumerate(enumerate, 0, 2);
+    }
+
+    bool empty() const { return children.empty(); }
+
+    unsigned next(unsigned prefix, CardId card) const {
+        return children[prefix][rank_of(card) - 2];
+    }
+
+private:
+    std::vector<std::array<unsigned, 13>> children;
+
+    void accept(const Hand& layout, const Selection& selection) {
+        const Features ranks(layout);
+
+        for (const auto& rule : selection.rules) {
+            if (rule.accepts_ranks(ranks)) {
+                insert(layout);
+                return;
+            }
+        }
+    }
+
+    void insert(const Hand& layout) {
+        unsigned prefix = 0;
+
+        for (int i = 0; i < layout.count; i++) {
+            const auto rank = rank_of(layout.cards[i]) - 2;
+
+            if (!children[prefix][rank]) {
+                children[prefix][rank] = children.size();
+                children.emplace_back();
+            }
+
+            prefix = children[prefix][rank];
+        }
+    }
+};
+
 // Counting and solving visit exactly the same board-compatible combos.
 // Count-only calls skip hand ranking, sorting and allocation of the expanded range.
-size_t expand(Game game, Board& board, std::string_view text, Range* output) {
+size_t expand(Game game, Board& board, std::string_view text, Range* output, size_t limit) {
     Hand hand;
     hand.count = hole_count(game);
 
@@ -345,6 +470,9 @@ size_t expand(Game game, Board& board, std::string_view text, Range* output) {
     if (all && !output) return combinations(deck_size - 5, hand.count);
 
     Selection selection(hand.count, board.used, text);
+
+    if (selection.exact.size() > limit)
+        throw std::invalid_argument("Omaha range exceeds memory budget");
 
     if (selection.rules.empty()) {
         if (output) {
@@ -356,16 +484,22 @@ size_t expand(Game game, Board& board, std::string_view text, Range* output) {
         return selection.exact.size();
     }
 
-    if (all) output->reserve(combinations(deck_size - 5, hand.count));
+    if (all) {
+        const auto total = combinations(deck_size - 5, hand.count);
+        if (total > limit) throw std::invalid_argument("Omaha range exceeds memory budget");
+        output->reserve(total);
+    }
+
+    const RankPlan plan(selection, hand.count);
 
     size_t matches = 0;
 
-    auto enumerate = [&](auto& self, int position, CardId next) -> void {
+    auto enumerate = [&](auto& self, int position, CardId next, auto prefix) -> void {
         if (position == hand.count) {
             hand.weight = all ? 1 : selection.weight(hand);
             if (!hand.weight) return;
 
-            matches++;
+            if (++matches > limit) throw std::invalid_argument("Omaha range exceeds memory budget");
             if (output) output->push_back(hand);
             return;
         }
@@ -374,11 +508,22 @@ size_t expand(Game game, Board& board, std::string_view text, Range* output) {
             if (board.used & (1ULL << card)) continue;
 
             hand.cards[position] = card;
-            self(self, position + 1, card + 1);
+
+            // Compile a separate loop for unrestricted scans so suit-only
+            // filters pay no rank-plan overhead on every card.
+            if constexpr (std::is_same_v<decltype(prefix), std::nullptr_t>) {
+                self(self, position + 1, card + 1, nullptr);
+            } else {
+                const unsigned child = plan.next(prefix, card);
+                if (child) self(self, position + 1, card + 1, child);
+            }
         }
     };
 
-    enumerate(enumerate, 0, 0);
+    if (plan.empty())
+        enumerate(enumerate, 0, 0, nullptr);
+    else
+        enumerate(enumerate, 0, 0, 0u);
 
     return matches;
 }
@@ -387,14 +532,14 @@ size_t expand(Game game, Board& board, std::string_view text, Range* output) {
 
 size_t range_size(Game game, std::string_view board_text, std::string_view range) {
     Board board(board_text);
-    return expand(game, board, range, nullptr);
+    return expand(game, board, range, nullptr, std::numeric_limits<size_t>::max());
 }
 
-Range parse_range(Game game, std::string_view board_text, std::string_view range) {
+Range parse_range(Game game, std::string_view board_text, std::string_view range, size_t limit) {
     Board board(board_text);
     Range result;
 
-    expand(game, board, range, &result);
+    expand(game, board, range, &result, limit);
 
     if (result.empty())
         throw std::invalid_argument("No Omaha combos match this range on the board");

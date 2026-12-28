@@ -3,7 +3,9 @@
 #include "solver.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <span>
+#include <utility>
 
 namespace river::plo {
 
@@ -26,7 +28,20 @@ struct Hand {
 
 using Range = std::vector<Hand>;
 
-Range parse_range(Game game, std::string_view board, std::string_view range);
+Range parse_range(Game game, std::string_view board, std::string_view range,
+                  size_t limit = std::numeric_limits<size_t>::max());
+
+// Translate each canonical combo back to its original spelling and position.
+// A nonempty map is only needed when returning strategy tables.
+struct SuitMapping {
+    std::array<std::vector<std::pair<std::uint64_t, std::string>>, 2> original;
+    std::array<std::vector<std::uint64_t>, 2>
+        columns;  // Canonical masks after dead hands are removed
+
+    std::string canonicalise(std::string_view board, std::array<Range, 2>& ranges,
+                             bool collect_strategies);
+    void restore(Result& result) const;
+};
 
 class Deals {
 public:
@@ -36,14 +51,15 @@ public:
 
     // One per worker. Card data, blocker indices and suit groups are shared.
     struct Scratch {
-        std::vector<double> mass;
+        std::vector<double> weight_by_subset;  // Opponent weight containing each card subset
         std::vector<double> expanded_reach;
-        double total = 0;
+        double total_weight = 0;  // Each opponent hand counted once
 
         void reset(size_t slots);
     };
 
     explicit Deals(const Spot& spot, const SolveConfig& config = {});
+    Deals(const Spot& spot, const SolveConfig& config, std::array<Range, 2> ranges);
 
     static size_t estimate_bytes(Game game, size_t oop, size_t ip, size_t threads,
                                  bool suit_isomorphism);
@@ -93,8 +109,8 @@ private:
         return blockers[p].rows[reps.empty() ? index : reps[index]];
     }
 
-    void add(int player, size_t index, double weight, Scratch& scratch) const;
-    double compatible(int player, const Row& row, const Scratch& scratch) const;
+    void add_opponent_hand(int opponent, size_t hand, double weight, Scratch& scratch) const;
+    double compatible_weight(int player, const Row& row, const Scratch& scratch) const;
     bool sparse_terminal(int player, std::span<const double> reach, double payoff,
                          std::span<double> values, bool showdown) const;
 };

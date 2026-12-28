@@ -34,7 +34,122 @@ bool preserves(const Range& range, const Index& index, const Permutation& suits)
     return true;
 }
 
+// Two suit permutations can give the same board but different ranges.
+// Break ties by the weighted OOP combos first, then the weighted IP combos.
+Permutation canonical_suits(std::uint64_t board, const std::array<Range, 2>& ranges) {
+    Permutation suits{0, 1, 2, 3};
+    std::uint64_t best = board;
+    std::vector<Permutation> candidates;
+
+    do {
+        const auto mask = permute(board, suits);
+        if (mask < best) {
+            best = mask;
+            candidates.clear();
+        }
+        if (mask == best) candidates.push_back(suits);
+    } while (std::ranges::next_permutation(suits).found);
+
+    for (const auto& range : ranges) {
+        if (candidates.size() == 1) break;
+
+        using WeightedRange = std::vector<std::pair<std::uint64_t, double>>;
+        WeightedRange lowest, current;
+        current.reserve(range.size());
+        std::vector<Permutation> tied;
+
+        for (const auto& candidate : candidates) {
+            current.clear();
+            for (const auto& hand : range)
+                current.emplace_back(permute(hand.mask(), candidate), hand.weight);
+
+            std::ranges::sort(current);
+            if (tied.empty() || current < lowest) {
+                lowest = current;
+                tied.clear();
+            }
+            if (current == lowest) tied.push_back(candidate);
+        }
+        candidates = std::move(tied);
+    }
+
+    return candidates.front();
+}
+
 }  // namespace
+
+std::string SuitMapping::canonicalise(std::string_view board, std::array<Range, 2>& ranges,
+                                      bool collect_strategies) {
+    const auto mask = Board(board).used;
+    const auto suits = canonical_suits(mask, ranges);
+    auto public_cards = permute(mask, suits);
+    std::string name;
+
+    while (public_cards) {
+        const CardId card = std::bit_width(public_cards) - 1;
+        name += card_name(card);
+        public_cards ^= 1ULL << card;
+    }
+
+    for (int p : {0, 1}) {
+        auto& range = ranges[p];
+        original[p].clear();
+        if (collect_strategies) original[p].reserve(range.size());
+
+        for (auto& hand : range) {
+            if (collect_strategies)
+                original[p].emplace_back(permute(hand.mask(), suits), hand.name());
+
+            for (int i = 0; i < hand.count; i++) {
+                auto& card = hand.cards[i];
+                card = card - suit_of(card) + suits[suit_of(card)];
+            }
+        }
+
+        // Ranks survive a suit renaming. Resolve equal ranks consistently
+        // so the two showdown sweeps add weights in the same order.
+        std::ranges::sort(range, [](const Hand& a, const Hand& b) {
+            if (a.rank != b.rank) return a.rank < b.rank;
+            return a.mask() < b.mask();
+        });
+    }
+
+    return name;
+}
+
+void SuitMapping::restore(Result& result) const {
+    if (result.strategies.empty()) return;
+
+    for (int p : {0, 1}) {
+        // All decisions for this seat have the same columns. Compute the
+        // inverse mapping once, skipping hands with no legal opponent.
+        const auto player = static_cast<Player>(p);
+        Index column;
+        column.reserve(columns[p].size());
+        for (size_t i = 0; i < columns[p].size(); i++)
+            column.emplace(columns[p][i], i);
+
+        std::vector<unsigned> order;
+        std::vector<std::string> names;
+        for (const auto& [mask, name] : original[p]) {
+            auto it = column.find(mask);
+            if (it == column.end()) continue;
+            order.push_back(it->second);
+            names.push_back(name);
+        }
+
+        std::vector<double> reordered(order.size());
+        for (auto& strategy : result.strategies) {
+            if (strategy.player != player) continue;
+            strategy.hands = names;
+            for (auto& row : strategy.probabilities) {
+                for (size_t i = 0; i < order.size(); i++)
+                    reordered[i] = row[order[i]];
+                row.swap(reordered);
+            }
+        }
+    }
+}
 
 void Deals::group_suits(std::string_view board) {
     // A permutation must preserve the fixed board AND both weighted ranges.

@@ -7,10 +7,9 @@
 #include <stdexcept>
 
 namespace river {
-namespace {
 
 // Compare category first, then groups ordered by multiplicity and rank.
-HandRank five(const std::array<CardId, 5>& cards) {
+HandRank evaluate_five(const std::array<CardId, 5>& cards) {
     int counts[15]{};
     bool flush = true;
 
@@ -71,6 +70,8 @@ HandRank five(const std::array<CardId, 5>& cards) {
     return category;
 }
 
+namespace {
+
 HandRank holdem(const std::array<CardId, 7>& cards) {
     HandRank best = 0;
 
@@ -85,7 +86,7 @@ HandRank holdem(const std::array<CardId, 7>& cards) {
                 }
             }
 
-            best = std::max(best, five(subset));
+            best = std::max(best, evaluate_five(subset));
         }
     }
 

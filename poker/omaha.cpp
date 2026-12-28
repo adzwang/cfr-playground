@@ -1,0 +1,322 @@
+#include "omaha.hpp"
+#include "omaha_cards.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <numeric>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
+
+namespace river::plo {
+
+namespace {
+
+// Every subset size is bounded both by the smaller range and by the deck.
+// For example, a million PLO6 combos still have at most 1,081 distinct pairs.
+size_t slot_bound(int cards, size_t hands) {
+    size_t slots = 0;
+
+    for (int i = 1; i <= cards; i++) {
+        slots += std::min(hands * combinations(cards, i), combinations(deck_size - 5, i));
+    }
+
+    return slots;
+}
+
+}  // namespace
+
+Chips pot_raise_to(Chips pot, Chips bet, Chips stack) {
+    // Once both players have put in bet, the pot is pot + 2 * bet.
+    return std::min<long long>(stack, pot + 3LL * bet);
+}
+
+size_t Deals::estimate_bytes(Game game, size_t oop, size_t ip, size_t threads,
+                             bool suit_isomorphism) {
+    const int cards = hole_count(game);
+    const size_t subsets = (1U << cards) - 1;
+    const size_t slots = slot_bound(cards, std::min(oop, ip));
+
+    // Include spare vector capacity for IDs, initial reach, temporary weights
+    // and an allowance for the hash table and accumulator per distinct subset.
+    const size_t per_hand =
+        sizeof(Hand) + sizeof(Row) + 3 * sizeof(double) + 2 * subsets * sizeof(unsigned);
+
+    const size_t grouping =
+        suit_isomorphism ? (oop + ip) * 56 + threads * std::max(oop, ip) * sizeof(double) : 0;
+
+    return (oop + ip) * per_hand + slots * (48 + threads * sizeof(double)) + grouping;
+}
+
+Deals::Deals(const Spot& spot, const SolveConfig& config) : sparse(config.sparse_reach) {
+    for (int p : {0, 1}) {
+        hands[p] = parse_range(spot.game, spot.board, spot.ranges[p]);
+    }
+
+    build_blockers();
+    Scratch scratch;
+
+    // Use integer counts so cancellation cannot leave a phantom legal deal.
+    // Removing a combo with no opponent cannot invalidate another legal deal.
+    for (int p : {0, 1}) {
+        scratch.reset(slots);
+
+        for (size_t j = 0; j < hands[1 - p].size(); j++) {
+            add(1 - p, j, 1, scratch);
+        }
+
+        initial[p].reserve(hands[p].size());
+        size_t kept = 0;
+
+        for (size_t i = 0; i < hands[p].size(); i++) {
+            if (compatible(p, blockers[p].rows[i], scratch) == 0) continue;
+
+            initial[p].push_back(hands[p][i].weight);
+            hands[p][kept] = hands[p][i];
+            blockers[p].rows[kept] = blockers[p].rows[i];
+            kept++;
+        }
+
+        if (!kept) throw std::invalid_argument("No compatible Omaha deals");
+
+        hands[p].resize(kept);
+        blockers[p].rows.resize(kept);
+    }
+
+    std::vector<double> compatible_weights(hands[0].size());
+    fold(Player::OOP, initial[1], 1, compatible_weights, scratch);
+    normalizer = expect(compatible_weights, Player::OOP);
+
+    if (!(normalizer > 0)) throw std::invalid_argument("No positive Omaha deal weight");
+
+    if (config.suit_isomorphism) group_suits(spot.board);
+}
+
+void Deals::build_blockers() {
+    // Assign the same slot to a subset in either range, independent of card order.
+    // Build the dictionary from the smaller range. The hot path only uses indices.
+    const int small = hands[0].size() <= hands[1].size() ? 0 : 1;
+    const int cards = hands[small].front().count;
+    std::unordered_map<std::uint64_t, unsigned> dictionary;
+    dictionary.reserve(slot_bound(cards, hands[small].size()));
+
+    // First give every subset in the smaller range a temporary ID. Allocate
+    // dense mass slots only when the larger range contains the same subset.
+    constexpr unsigned unused = ~0U;
+    std::vector<unsigned> remap;
+
+    for (int p : {small, 1 - small}) {
+        auto& table = blockers[p];
+        table.rows.reserve(hands[p].size());
+
+        if (p == small) {
+            table.ids.reserve(hands[p].size() * ((1U << cards) - 1));
+        } else {
+            remap.assign(dictionary.size(), unused);
+        }
+
+        for (const auto& hand : hands[p]) {
+            const auto mask = hand.mask();
+            const unsigned begin = table.ids.size();
+            std::array<unsigned, 32> even;
+            size_t count = 0;
+
+            for (auto subset = mask; subset; subset = (subset - 1) & mask) {
+                unsigned id;
+
+                if (p == small) {
+                    id = dictionary.try_emplace(subset, dictionary.size()).first->second;
+                } else {
+                    auto entry = dictionary.find(subset);
+                    if (entry == dictionary.end()) continue;
+
+                    auto& slot = remap[entry->second];
+                    if (slot == unused) slot = slots++;
+                    id = slot;
+                }
+
+                if (std::popcount(subset) % 2 == 1) {
+                    table.ids.push_back(id);
+                } else {
+                    even[count++] = id;
+                }
+            }
+
+            const unsigned split = table.ids.size();
+            table.ids.insert(table.ids.end(), even.begin(), even.begin() + count);
+            table.rows.push_back({begin, split, unsigned(table.ids.size()), hand.rank, mask});
+        }
+    }
+
+    // Compact in place, preserving odd/even order and the arithmetic order.
+    auto& table = blockers[small];
+    unsigned next = 0;
+    for (auto& row : table.rows) {
+        const auto old = row;
+        row.begin = next;
+
+        for (unsigned i = old.begin; i < old.even; i++) {
+            const auto slot = remap[table.ids[i]];
+            if (slot != unused) table.ids[next++] = slot;
+        }
+
+        row.even = next;
+
+        for (unsigned i = old.even; i < old.end; i++) {
+            const auto slot = remap[table.ids[i]];
+            if (slot != unused) table.ids[next++] = slot;
+        }
+
+        row.end = next;
+    }
+    table.ids.resize(next);
+}
+
+void Deals::Scratch::reset(size_t slots) {
+    total = 0;
+    mass.assign(slots, 0.0);
+}
+
+void Deals::add(int player, size_t index, double weight, Scratch& scratch) const {
+    if (weight == 0) return;
+
+    const auto& table = blockers[player];
+    const auto& row = table.rows[index];
+
+    scratch.total += weight;
+
+    for (unsigned i = row.begin; i < row.end; i++) {
+        scratch.mass[table.ids[i]] += weight;
+    }
+}
+
+double Deals::compatible(int player, const Row& row, const Scratch& scratch) const {
+    if (scratch.total == 0) return 0;
+
+    const auto& ids = blockers[player].ids;
+    double result = scratch.total;
+
+    // With k shared cards the contribution is (1 - 1)^k, zero for every k > 0.
+    for (unsigned i = row.begin; i < row.even; i++) {
+        result -= scratch.mass[ids[i]];
+    }
+
+    for (unsigned i = row.even; i < row.end; i++) {
+        result += scratch.mass[ids[i]];
+    }
+
+    return std::max(0.0, result);
+}
+
+double Deals::expect(const std::vector<double>& values, Player player) const {
+    const int p = std::to_underlying(player);
+    const auto& map = groups[p].group_of;
+
+    if (map.empty()) {
+        return std::inner_product(values.begin(), values.end(), initial[p].begin(), 0.0);
+    }
+
+    double result = 0;
+
+    for (size_t i = 0; i < map.size(); i++) {
+        result += hands[p][i].weight * values[map[i]];
+    }
+
+    return result;
+}
+
+// When very few opponent combos can reach a leaf, direct mask comparisons
+// avoid clearing and reading the entire subset table. Never drop a tiny reach.
+bool Deals::sparse_terminal(int p, std::span<const double> reach, double payoff,
+                            std::span<double> values, bool showdown) const {
+    std::array<size_t, 4> active;
+    size_t count = 0;
+
+    for (size_t j = 0; j < reach.size(); j++) {
+        if (reach[j] == 0) continue;
+        if (count == active.size()) return false;
+        active[count++] = j;
+    }
+
+    if (count == 0) {
+        std::ranges::fill(values, 0.0);
+        return true;
+    }
+
+    for (size_t i = 0; i < values.size(); i++) {
+        const auto& own = own_row(p, i);
+        double sum = 0;
+
+        for (size_t k = 0; k < count; k++) {
+            const auto j = active[k];
+            const auto& other = blockers[1 - p].rows[j];
+            if (own.mask & other.mask) continue;
+
+            if (!showdown || own.rank > other.rank)
+                sum += reach[j];
+            else if (own.rank < other.rank)
+                sum -= reach[j];
+        }
+
+        values[i] = payoff * sum;
+    }
+
+    return true;
+}
+
+void Deals::fold(Player player, std::span<const double> reach, double payoff,
+                 std::span<double> values, Scratch& scratch) const {
+    const int p = std::to_underlying(player);
+    reach = expand_reach(1 - p, reach, scratch);
+    if (sparse && sparse_terminal(p, reach, payoff, values, false)) return;
+
+    scratch.reset(slots);
+
+    for (size_t j = 0; j < reach.size(); j++) {
+        add(1 - p, j, reach[j], scratch);
+    }
+
+    for (size_t i = 0; i < values.size(); i++) {
+        values[i] = payoff * compatible(p, own_row(p, i), scratch);
+    }
+}
+
+void Deals::showdown(Player player, std::span<const double> reach, double stake,
+                     std::span<double> values, Scratch& scratch) const {
+    const int p = std::to_underlying(player);
+    reach = expand_reach(1 - p, reach, scratch);
+    if (sparse && sparse_terminal(p, reach, stake, values, true)) return;
+
+    const auto& opponents = blockers[1 - p].rows;
+
+    // Strict comparisons keep ties out of both sweeps.
+    scratch.reset(slots);
+    size_t j = 0;
+
+    for (size_t i = 0; i < values.size(); i++) {
+        const auto& own = own_row(p, i);
+
+        while (j < opponents.size() && opponents[j].rank < own.rank) {
+            add(1 - p, j, reach[j], scratch);
+            j++;
+        }
+
+        values[i] = stake * compatible(p, own, scratch);
+    }
+
+    scratch.reset(slots);
+    j = opponents.size();
+
+    for (size_t i = values.size(); i-- > 0;) {
+        const auto& own = own_row(p, i);
+
+        while (j > 0 && opponents[j - 1].rank > own.rank) {
+            j--;
+            add(1 - p, j, reach[j], scratch);
+        }
+
+        values[i] -= stake * compatible(p, own, scratch);
+    }
+}
+
+}  // namespace river::plo

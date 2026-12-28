@@ -15,11 +15,15 @@ using HandRank = int;
 using Chips = int;
 using IterationCount = int;
 
-// Merge bets and raise-to totals at or above this percentage of the effective stack.
+// When a jam is legal, merge sizes at or above this percentage of the effective stack.
 inline constexpr int ALL_IN_THRESHOLD_PERCENT = 95;
 static_assert(ALL_IN_THRESHOLD_PERCENT > 0 && ALL_IN_THRESHOLD_PERCENT <= 100);
 
 enum class Player { OOP, IP };
+enum class Game { NLH, PLO4, PLO5, PLO6 };
+
+// Higher wins. The caller supplies five distinct cards.
+HandRank evaluate_five(const std::array<CardId, 5>& cards);
 
 // One exact pair of hole cards in a player's range on a fixed board.
 struct Hand {
@@ -36,8 +40,8 @@ using Range = std::vector<Hand>;
 // Accepts "all", exact combos and classes such as "TT+,ATs+,AcKd:0.5". Weakest first.
 Range parse_range(std::string_view board, std::string_view range);
 
-// Standard opening sizes, rounded to whole chips, plus the effective all-in.
-std::vector<Chips> standard_bets(Chips pot, Chips stack);
+// Standard opening sizes, rounded to whole chips, up to the legal maximum.
+std::vector<Chips> standard_bets(Chips pot, Chips stack, Game game = Game::NLH);
 
 // Inputs at the start of the river.
 struct Spot {
@@ -47,8 +51,9 @@ struct Spot {
     Chips stack;                        // Effective stack remaining per player
     std::vector<Chips> bets;            // Allowed opening bets in chips for either player
 
-    // Multiples of an OOP lead. A click is 2x. Jam is always available with chips behind.
+    // Multiples of an OOP lead. A click is 2x. The maximum legal raise is always offered.
     std::vector<double> ip_raise_to = {2.0, 2.5, 3.0, 4.0};
+    Game game = Game::NLH;
 };
 
 // Average strategy at one public decision point. Each private hand here
@@ -80,6 +85,18 @@ struct SolveConfig {
     bool linear_averaging = false;
     bool collect_strategies = true;
     std::function<void(const Progress&)> on_progress;
+    size_t threads = 1;             // Includes the calling thread, bounded by the root action count
+    bool suit_isomorphism = false;  // PLO only, requires exact board and range symmetry
+    bool sparse_reach = false;      // PLO terminal shortcut for very few live opponent hands
+    size_t omaha_memory_mib = 2048;  // Budget for the estimated dense solve size
+};
+
+struct SolveStats {
+    size_t threads = 1;
+    std::array<size_t, 2> hands{};
+    std::array<size_t, 2> policy_rows{};  // Private hands after any suit grouping
+    size_t blocker_slots = 0;
+    double iteration_seconds = 0;  // Training loop including best-response checkpoints
 };
 
 struct Result {
@@ -88,6 +105,7 @@ struct Result {
     double oop_ev;          // Expected chips won net of river contributions. IP gets pot - oop_ev.
     double exploitability;  // Mean gain in chips from a unilateral best response
     std::vector<Strategy> strategies;  // One table per nonterminal betting history
+    SolveStats stats;
 };
 
 // One iteration updates OOP, then IP, across all compatible deals.

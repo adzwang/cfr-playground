@@ -5,6 +5,6 @@ cc_binary(
     name = "benchmark",
     srcs = ["benchmark.cpp"],
     copts = COPTS,
-    visibility = ["//nlh:__pkg__"],
-    deps = ["//nlh:solver"],
+    visibility = ["//poker:__pkg__"],
+    deps = ["//poker:solver"],
 )

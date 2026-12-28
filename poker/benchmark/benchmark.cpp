@@ -1,4 +1,4 @@
-#include "nlh/solver.hpp"
+#include "poker/solver.hpp"
 
 #include <algorithm>
 #include <array>

@@ -1,4 +1,7 @@
-exports_files(["format.sh"])
+exports_files([
+    "compile_commands.py",
+    "format.sh",
+])
 
 config_setting(
     name = "opt_mode",

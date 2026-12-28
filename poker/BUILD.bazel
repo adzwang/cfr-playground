@@ -1,0 +1,90 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools:copts.bzl", "COPTS")
+
+cc_library(
+    name = "card",
+    hdrs = ["card.hpp"],
+)
+
+cc_library(
+    name = "solver",
+    srcs = [
+        "holdem.cpp",
+        "omaha.cpp",
+        "omaha_cards.cpp",
+        "omaha_cards.hpp",
+        "omaha_range.cpp",
+        "omaha_symmetry.cpp",
+        "root_workers.hpp",
+        "solver.cpp",
+    ],
+    hdrs = [
+        "omaha.hpp",
+        "showdown.hpp",
+        "solver.hpp",
+    ],
+    copts = COPTS,
+    visibility = ["//poker/benchmark:__pkg__"],
+    deps = [":card"],
+)
+
+cc_binary(
+    name = "river",
+    srcs = ["main.cpp"],
+    copts = COPTS,
+    deps = [":solver"],
+)
+
+alias(
+    name = "benchmark",
+    actual = "//poker/benchmark:benchmark",
+)
+
+cc_test(
+    name = "solver_test",
+    size = "small",
+    srcs = ["solver_test.cpp"],
+    copts = COPTS,
+    deps = [
+        ":card",
+        ":solver",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "reference_test",
+    size = "small",
+    srcs = ["reference_test.cpp"],
+    copts = COPTS,
+    deps = [
+        ":solver",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "omaha_test",
+    size = "small",
+    srcs = ["omaha_test.cpp"],
+    copts = COPTS,
+    deps = [
+        ":solver",
+        "@googletest//:gtest_main",
+    ],
+)
+
+sh_test(
+    name = "omaha_verify",
+    size = "small",
+    srcs = ["verification/verify.sh"],
+    args = [
+        "$(location verification/verify.py)",
+        "$(location :river)",
+    ],
+    data = [
+        "verification/verify.py",
+        ":river",
+    ],
+)

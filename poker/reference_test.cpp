@@ -1,11 +1,10 @@
 #include "showdown.hpp"
 
+#include <gtest/gtest.h>
 #include <algorithm>
 #include <cmath>
-#include <iostream>
 #include <numeric>
 #include <random>
-#include <stdexcept>
 
 namespace {
 
@@ -38,10 +37,7 @@ void verify(const Range& own, const Range& opponents, const std::vector<double>&
     for (size_t i = 0; i < own.size(); i++) {
         const double expected = reference(own[i], opponents, reach) * stake;
 
-        if (!(std::abs(values[i] - expected) < 1e-8)) {
-            std::cerr << own[i].name() << " expected " << expected << " got " << values[i] << '\n';
-            throw std::runtime_error("Showdown mismatch");
-        }
+        EXPECT_LT(std::abs(values[i] - expected), 1e-8) << own[i].name();
     }
 }
 
@@ -55,7 +51,7 @@ void compare(const Range& own, const Range& opponents, std::mt19937& random) {
     verify(own, opponents, reach);
 }
 
-void sparse_reach() {
+TEST(Showdown, SparseReach) {
     constexpr auto board = "2c4d6h8sTc";
     const auto own = parse_range(board, "JsJh,QsQh,KsKh,AsAh");
     const auto opponents = parse_range(board, "Qs8d,JsJh,QsQh,AsAh");
@@ -69,16 +65,10 @@ void sparse_reach() {
 
     showdown(own, opponents, tiny, 1, values);
 
-    if (values[1] != tiny[1]) {
-        throw std::runtime_error("Nonzero reach was lost");
-    }
+    EXPECT_EQ(values[1], tiny[1]);
 }
 
-}  // namespace
-
-int main() {
-    sparse_reach();
-
+TEST(Showdown, RandomRangesMatchEnumeration) {
     std::mt19937 random(314159);
     std::array<CardId, deck_size> deck;
     std::iota(deck.begin(), deck.end(), 0);
@@ -90,6 +80,8 @@ int main() {
         for (int i = 0; i < 5; i++) {
             board += card_name(deck[i]);
         }
+
+        SCOPED_TRACE(board);
 
         auto sample = [&] {
             std::string combos;
@@ -110,9 +102,16 @@ int main() {
         compare(first, second, random);
         compare(second, first, random);
     }
+}
+
+TEST(Showdown, FullRangesMatchEnumeration) {
+    std::mt19937 random(314159);
 
     for (auto board : {"AcKcQcJcTc", "AsAdAhAc2h", "2c4d6h8sTc"}) {
+        SCOPED_TRACE(board);
         auto full = parse_range(board, "all");
         compare(full, full, random);
     }
 }
+
+}  // namespace

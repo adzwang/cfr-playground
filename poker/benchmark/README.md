@@ -1,18 +1,72 @@
 # CPU measurements
 
-Run from the repository root. All modes use one solver thread, board
+Run from the repository root.
+
+## First PLO profile
+
+```sh
+python3 -B poker/benchmark/omaha_profile.py
+```
+
+This builds a separate single-thread binary with GCC 14, then runs 40 DCFR
+iterations of PLO6. The spot uses `rundown&ss` against `rundown&ts` on
+`AcKd8c7h2c` with a 100-chip pot, 400 effective and standard bets.
+Change the workload with `--case plo4`, `--case plo5` or `--case symmetric`.
+For a longer sample, add `--iterations 150`.
+
+The script prints a temporary directory and the most frequently sampled
+source lines. Inside that directory, start with `less -S functions.txt`.
+Press `q` to exit. GNU gprof estimates CPU usage by periodically recording
+the instruction address. At 100 Hz, one sample represents about 10 ms
+of CPU time. For example, 90 of 300 samples gives an estimate of 30%.
+
+* **% time** and **self seconds** estimate the time spent in a function's
+  own instructions. Look at the first few rows for optimisation candidates.
+* **calls** counts instrumented function entries. Inlining can eliminate
+  calls. A frequently called function may still be cheap.
+* **cumulative seconds** adds the self times of all rows so far.
+* **lines.txt** uses `addr2line` to locate samples in the solver and Omaha
+  sources. Compiler optimisations can move instructions between lines.
+* **commands.txt** records how the binary was built and run. The `-g` flag
+  supplies source locations and `-pg` enables profiling. To inspect the call
+  graph, run `gprof -b -q ./river gmon.out | less -S` in the profile directory.
+
+The profile covers startup, range expansion and solving. It cannot count
+cache misses or establish that a particular load stalled the CPU.
+Use the release benchmark to check whether a change made solves faster.
+
+## PLO wall time and thread scaling
+
+```sh
+bazel build //poker:river
+python3 -B poker/benchmark/omaha_benchmark.py --threads 1 2 4 6
+python3 -B poker/benchmark/omaha_benchmark.py --case symmetric --threads 1 4 --compare
+```
+
+Each row gives the median of three runs, rotating execution order. Adjust
+with `--repeat` and `--iterations`. Wall time includes startup and range
+expansion. Loop time starts after setup and includes best-response checks.
+For a speedup, divide the one-thread time by the multi-thread time in the
+same column. The script checks full-precision EV and exploitability across
+thread counts within each mode. `--compare` adds sparse terminal evaluation
+and suit grouping, each separately. The symmetric board has three absent
+suits. The ordinary PLO6 board has no nontrivial suit symmetry.
+
+## NLH workloads
+
+The following NLH modes use one solver thread, board
 `2c4d6h8sTc`, a 100-chip pot, 400 effective and the standard betting tree.
 Full ranges mean 1,081 combos per player. Keep compiler flags, machine load
 and CPU affinity consistent when comparing runs.
 
-## Wall time
+### Wall time
 
 ```sh
-bazel run //nlh/benchmark
-bazel run //nlh/benchmark -- --convergence
+bazel run //poker/benchmark
+bazel run //poker/benchmark -- --convergence
 ```
 
-The first command is also available as `bazel run //nlh:benchmark`. It reports
+The first command is also available as `bazel run //poker:benchmark`. It reports
 median time over five end-to-end CFR+ solves including output table construction.
 The two cases use 1,000 iterations of QQ versus AA/JJ and 50 full-range iterations.
 
@@ -28,13 +82,13 @@ counts mean the variants passed at the same checkpoint.
 
 The solver uses GCC 14's `<experimental/simd>` to normalise independent
 hands together. The default x86-64 build uses two doubles per batch. On
-an AVX2 host you can opt into four. Only `nlh/solver.cpp` gets the extra
+an AVX2 host you can opt into four. Only `poker/solver.cpp` gets the extra
 compiler flags. There is no runtime CPU dispatch in the AVX2 build.
 
 ```sh
-bazel test --config=nlh-avx2 //nlh/...
-bazel run --config=nlh-avx2 //nlh/benchmark -- --convergence
-bazel run --config=nlh-avx2 //nlh:river -- 2c4d6h8sTc all all 100 400 standard 400 --algorithm=dcfr --summary
+bazel test --config=avx2 //poker/...
+bazel run --config=avx2 //poker/benchmark -- --convergence
+bazel run --config=avx2 //poker:river -- 2c4d6h8sTc all all 100 400 standard 400 --algorithm=dcfr --summary
 ```
 
 Compare the two binaries on the same CPU. Save the default executable
@@ -42,11 +96,11 @@ before rebuilding, since Bazel updates the same output path.
 
 ```sh
 work=$(mktemp -d)
-bazel build //nlh:river
-cp bazel-bin/nlh/river "$work/default"
-bazel build --config=nlh-avx2 //nlh:river
-cp bazel-bin/nlh/river "$work/avx2"
-python3 nlh/benchmark/compare.py "$work/default" "$work/avx2" --repeats 7
+bazel build //poker:river
+cp bazel-bin/poker/river "$work/default"
+bazel build --config=avx2 //poker:river
+cp bazel-bin/poker/river "$work/avx2"
+python3 poker/benchmark/compare.py "$work/default" "$work/avx2" --repeats 7
 ```
 
 To inspect GCC's automatic vectorisation decisions and the instructions
@@ -54,8 +108,8 @@ generated for explicit batches, run these from the repository root.
 
 ```sh
 work=$(mktemp -d)
-g++-14 -std=c++23 -O3 -mavx2 -ffp-contract=off -fopt-info-vec-all="$work/loops.txt" \
-    -c nlh/solver.cpp -o "$work/solver.o"
+g++-14 -I. -std=c++23 -O3 -mavx2 -ffp-contract=off -fopt-info-vec-all="$work/loops.txt" \
+    -c poker/solver.cpp -o "$work/solver.o"
 grep 'solver.cpp:.*optimized: loop vectorized' "$work/loops.txt" | sort -u
 objdump -d "$work/solver.o" | grep 'vdivpd.*ymm'
 ```
@@ -74,15 +128,15 @@ a separate executable with `-O3 -g -pg -no-pie` so profiling instrumentation
 stays out of release timings.
 
 ```sh
-python3 nlh/benchmark/cpu_profile.py
-python3 nlh/benchmark/cpu_profile.py --algorithm cfr+ --iterations 3000
+python3 poker/benchmark/cpu_profile.py
+python3 poker/benchmark/cpu_profile.py --algorithm cfr+ --iterations 3000
 ```
 
 The default is 2,000 full-range DCFR iterations. The script prints a new
 temporary directory or accepts `--output PATH` for a new directory. It saves
 the compiler version and commands, binary, solver source, solve summary,
 raw `gmon.out`, GNU gprof flat profile in `functions.txt` and a source
-breakdown in `lines.txt`. Use `--source PATH` to compile another nlh directory.
+breakdown in `lines.txt`. Use `--source PATH` to compile another solver directory.
 
 The line report maps sampled instruction addresses to the first solver.cpp
 frame reported by addr2line, including inlined code. Percentages use all
@@ -99,8 +153,8 @@ working tree without switching branches. Supply a different commit if needed.
 work=$(mktemp -d)
 git archive 0fc48de nlh | tar -x -C "$work"
 g++-14 -std=c++23 -O3 "$work"/nlh/{cards,solver,main}.cpp -o "$work/before"
-g++-14 -std=c++23 -O3 nlh/{cards,solver,main}.cpp -o "$work/after"
-python3 nlh/benchmark/compare.py "$work/before" "$work/after"
+g++-14 -I. -std=c++23 -O3 poker/{holdem,main,omaha,omaha_cards,omaha_range,omaha_symmetry,solver}.cpp -o "$work/after"
+python3 poker/benchmark/compare.py "$work/before" "$work/after"
 ```
 
 The script alternates execution order and compares medians of five runs

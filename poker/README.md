@@ -1,21 +1,27 @@
-# Heads-up NLH river solver
+# Heads-up poker river solver
+
+Solves NLH by default. Pass `--game=plo4`, `plo5` or `plo6` for Omaha and see
+[the Omaha guide](omaha.md) for its ranges and betting rules.
 
 Run these from the repository root. Bazel builds the executable before running it.
 
 ```sh
-bazel run //nlh:river
-bazel test //nlh:all
+bazel run //poker:river
+bazel test //poker:all
 ```
 
-In `//nlh:river`, `//nlh` selects the directory containing `BUILD.bazel` and
+In `//poker:river`, `//poker` selects the directory containing `BUILD.bazel` and
 `river` selects the executable defined there. The executable and tests both
 depend on the `solver` library. The package uses the repo's C++23 settings
-and shared compiler flags. To compile without running, use `bazel build //nlh:river`.
+and shared compiler flags. To compile without running, use `bazel build //poker:river`.
+
+For clangd, `bazel run //:compile_commands` writes `compile_commands.json`. Rerun
+it after adding files or dependencies.
 
 ## Solve to an exploitability target
 
 ```sh
-bazel run //nlh:river -- 2c4d6h8sTc 'TT+,ATs+,KQs,76s:0.5' 'AKo,88+,A9s+' 100 400 standard 5000 \
+bazel run //poker:river -- 2c4d6h8sTc 'TT+,ATs+,KQs,76s:0.5' 'AKo,88+,A9s+' 100 400 standard 5000 \
     --target=0.001 --interval=100 --progress --summary --algorithm=dcfr
 ```
 
@@ -44,12 +50,19 @@ are in chips.
 
 ## Benchmarks and verification
 
+The test targets use GoogleTest. To run one suite or case, use Bazel's test filter.
+
+```sh
+bazel test //poker:solver_test --test_filter='NoLimit.*' --test_output=all
+bazel test //poker:reference_test --test_filter=Showdown.SparseReach --test_output=all
+```
+
 See the [CPU benchmark guide](benchmark/README.md) for time-to-target runs,
 sampling profiles and paired comparisons between revisions.
 
 ```sh
-bazel run //nlh:benchmark
-bazel test //nlh:all
+bazel run //poker:benchmark
+bazel test //poker:all
 ```
 
 The benchmark reports median wall time over five solves for QQ versus AA/JJ
@@ -79,7 +92,7 @@ duplicate amounts, and includes the effective stack exactly once. The jam
 appears as `bet-400` in this example. The default ranges are QsQh against AsAh and JsJh on 2c4d6h8sTc.
 
 ```sh
-bazel run //nlh:river -- 2c4d6h8sTc QsQh AsAh,JsJh 100 400 standard 100000
+bazel run //poker:river -- 2c4d6h8sTc QsQh AsAh,JsJh 100 400 standard 100000
 ```
 
 ## All-in threshold
@@ -119,7 +132,7 @@ BOARD OOP_RANGE IP_RANGE POT EFFECTIVE_STACK BET_SIZES ITERATIONS [IP_RAISES]
 ```
 
 ```sh
-bazel run //nlh:river -- 2c4d6h8sTc QsQh,9c9d AsAh,JsJh:0.8 100 400 50,100,200 5000 click,+1.5x,3x,4x,jam
+bazel run //poker:river -- 2c4d6h8sTc QsQh,9c9d AsAh,JsJh:0.8 100 400 50,100,200 5000 click,+1.5x,3x,4x,jam
 ```
 
 Amounts are positive integer chips. OOP acts first. Either player can
@@ -178,11 +191,6 @@ adding newly beaten opponent combos to a running total.
 | Our combo | Newly beaten by rank | Running total | Blocked weight | Win weight |
 | --- | --- | ---: | ---: | ---: |
 | `9s9h` | `7s7h`, `Qs8d` | 2 | 0 | 2 |
-| `TT+` | TT, JJ, QQ, KK and AA |
-| `AK` | All suited and offsuit AK combos |
-| `AKs`, `AKo` | Suited AK only or offsuit AK only |
-| `ATs+` | ATs, AJs, AQs and AKs (first rank fixed) |
-| `76s:0.5` | All available suited 76 combos with weight 0.5 |
 | `QsQh` | `JsJh` | 3 | 1 | 2 |
 | `KsKh` | None | 3 | 0 | 3 |
 
@@ -200,14 +208,14 @@ every pair. This bound applies to one showdown evaluation.
 
 * `card.hpp` defines the integer encoding. `parse_card("Ah")` gives 50,
   `card_name(50)` gives "Ah", `rank_of(50)` gives 14 and `suit_of(50)` gives 2.
-  These small functions live in the header-only Bazel target `//nlh:card`.
+  These small functions live in the header-only Bazel target `//poker:card`.
 * `solver.hpp` defines the inputs and outputs. A `Hand` contains two card IDs,
   a showdown rank and a starting weight. A `Strategy` groups all hands at
   one public decision. Picking one hand gives the equivalent of one Kuhn
   information set. For example, at `root/check/bet-100`, OOP checked and IP
   bet 100. With actions fold and call, `probabilities[1][0]` is the first
   hand's call frequency.
-* `cards.cpp` ranks each combo once by checking all 21 five-card subsets.
+* `holdem.cpp` ranks each combo once by checking all 21 five-card subsets.
 * `solver.cpp` builds the tree and alternates regret-matching+ updates.
   Each traversal handles a vector of hands. At showdown, two passes over
   sorted hands count weaker and stronger opponent hands, subtracting blocked

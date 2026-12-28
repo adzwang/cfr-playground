@@ -4,3 +4,8 @@ sh_binary(
     name = "format",
     srcs = ["//tools:format.sh"],
 )
+
+sh_binary(
+    name = "compile_commands",
+    srcs = ["//tools:compile_commands.py"],
+)

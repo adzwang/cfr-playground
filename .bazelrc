@@ -3,4 +3,4 @@ common --repo_env=CC=gcc-14
 build -c opt
 
 # Opt in on AVX2 hosts. Preserve the scalar arithmetic order in the solver.
-build:nlh-avx2 --per_file_copt=nlh/solver[.]cpp@-mavx2,-ffp-contract=off
+build:avx2 --per_file_copt=poker/solver[.]cpp@-mavx2,-ffp-contract=off

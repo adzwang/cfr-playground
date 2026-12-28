@@ -1,4 +1,6 @@
 #include "solver.hpp"
+#include "omaha.hpp"
+#include "root_workers.hpp"
 #include "showdown.hpp"
 
 #include <algorithm>
@@ -135,6 +137,7 @@ void evaluate_showdown(const Blockers& own, const Blockers& opponents, const Ran
 }
 
 struct Deals {
+    struct Scratch {};
     std::array<Range, 2> hands;
     Reach initial;
     std::array<Blockers, 2> blockers;
@@ -142,7 +145,7 @@ struct Deals {
     std::array<std::vector<int>, 2> identical;
     double normalizer;
 
-    explicit Deals(const Spot& spot) {
+    Deals(const Spot& spot, const SolveConfig&) {
         for (Player p : {OOP, IP}) {
             hands[index_of(p)] = parse_range(spot.board, spot.ranges[index_of(p)]);
         }
@@ -192,7 +195,8 @@ struct Deals {
         }
 
         Values compatible(hands[index_of(OOP)].size());
-        fold(OOP, initial[index_of(IP)], 1, compatible);
+        Scratch scratch;
+        fold(OOP, initial[index_of(IP)], 1, compatible, scratch);
         normalizer = expect(compatible, OOP);
 
         if (!(normalizer > 0)) {
@@ -205,7 +209,14 @@ struct Deals {
                                   0.0);
     }
 
-    void fold(Player player, const Values& opponent_reach, double payoff, Values& values) const {
+    void showdown(Player player, const Values& opponent_reach, double stake, Values& values,
+                  Scratch&) const {
+        evaluate_showdown(blockers[index_of(player)], blockers[index_of(opponent(player))],
+                          groups[index_of(player)], opponent_reach, stake, values);
+    }
+
+    void fold(Player player, const Values& opponent_reach, double payoff, Values& values,
+              Scratch&) const {
         const auto& own_hands = blockers[index_of(player)];
         const auto& opponent_hands = blockers[index_of(opponent(player))];
 
@@ -236,8 +247,7 @@ void showdown(const Range& own_hands, const Range& opponent_hands,
 
 namespace {
 
-// Sibling actions run sequentially. Reuse one set of temporary vectors at
-// each depth across all siblings, iterations and best-response traversals.
+// Each worker reuses these vectors at the same depth across actions and iterations.
 struct Workspace {
     Matrix strategy;
     Matrix action_util;
@@ -356,8 +366,14 @@ struct Node {
         children.push_back(std::move(child));
     }
 
-    void init(const Deals& deals) {
-        const auto num_hands = deals.hands[index_of(player)].size();
+    void init(const Reach& initial) {
+        if (kind != Kind::Decision) return;
+
+        const auto num_hands = initial[index_of(player)].size();
+
+        for (auto& child : children) {
+            child.init(initial);
+        }
 
         current_strategy = Matrix(actions.size(), Values(num_hands));
         regret_sum = Matrix(actions.size(), Values(num_hands));
@@ -382,26 +398,26 @@ struct Node {
     }
 };
 
-struct Tree {
+struct BettingTree {
     const Spot& spot;
-    Deals deals;
     double half;
-    std::deque<Workspace> workspaces;
-    Values root_util;
 
-    explicit Tree(const Spot& s) : spot(s), deals(s), half(s.pot / 2.0) {}
+    explicit BettingTree(const Spot& s) : spot(s), half(s.pot / 2.0) {}
 
-    // Only IP facing an opening bet has non-all-in sizes in this tree.
+    // IP can raise a lead by multiple sizes. Other raises use the legal maximum.
     std::set<Chips> raise_targets(Player player, Chips committed, Chips bet) const {
         if (bet == spot.stack) return {};
 
-        std::set<Chips> targets{spot.stack};
+        const Chips maximum =
+            spot.game == Game::NLH ? spot.stack : plo::pot_raise_to(spot.pot, bet, spot.stack);
+        std::set<Chips> targets{maximum};
 
         if (player == IP && committed == 0) {
             for (double multiple : spot.ip_raise_to) {
                 const double target = std::round(bet * multiple);
 
-                if (target < all_in_cutoff(spot.stack)) {
+                if (target < maximum &&
+                    (maximum < spot.stack || target < all_in_cutoff(spot.stack))) {
                     targets.insert(static_cast<Chips>(target));
                 }
             }
@@ -420,8 +436,6 @@ struct Tree {
             node.add("raise-to-" + std::to_string(target), facing(opponent(player), bet, target));
         }
 
-        node.init(deals);
-
         return node;
     }
 
@@ -434,10 +448,11 @@ struct Tree {
             node.add("check", Node(Node::Kind::Showdown, half));
         }
 
+        const bool can_jam = spot.game == Game::NLH || spot.stack <= spot.pot;
         bool jam_added = false;
 
         for (Chips bet : spot.bets) {
-            if (bet >= all_in_cutoff(spot.stack)) {
+            if (can_jam && bet >= all_in_cutoff(spot.stack)) {
                 if (jam_added) continue;
 
                 bet = spot.stack;
@@ -447,27 +462,88 @@ struct Tree {
             node.add("bet-" + std::to_string(bet), facing(opponent(player), 0, bet));
         }
 
-        node.init(deals);
-
         return node;
     }
+};
+
+// Estimate the main allocations before expanding "all" or allocating a strategy
+// matrix. Estimate scratch space once per traversal depth, shared by siblings.
+void check_omaha_memory(const Spot& spot, const SolveConfig& config, const Node& root) {
+    const size_t oop = plo::range_size(spot.game, spot.board, spot.ranges[0]);
+    const size_t ip = plo::range_size(spot.game, spot.board, spot.ranges[1]);
+    constexpr size_t mib = 1024 * 1024;
+    const size_t threads = std::min(config.threads, root.actions.size());
+    size_t bytes = plo::Deals::estimate_bytes(spot.game, oop, ip, threads, config.suit_isomorphism);
+
+    std::vector<size_t> scratch;
+
+    auto account = [&](auto& self, const Node& node, size_t depth) -> void {
+        if (node.kind != Node::Kind::Decision) return;
+
+        const size_t hands = node.player == OOP ? oop : ip;
+        const size_t actions = node.actions.size();
+
+        bytes += hands * actions * 3 * sizeof(double);
+
+        if (config.collect_strategies) {
+            bytes += hands * (actions * sizeof(double) + sizeof(std::string));
+        }
+
+        if (scratch.size() <= depth) scratch.push_back(0);
+
+        const size_t workspace = (2 + 2 * actions) * std::max(oop, ip) * sizeof(double);
+        scratch[depth] = std::max(scratch[depth], workspace);
+
+        for (const auto& child : node.children) {
+            self(self, child, depth + 1);
+        }
+    };
+
+    account(account, root, 0);
+    bytes += scratch.front();
+    bytes += threads * std::accumulate(scratch.begin() + 1, scratch.end(), size_t{0});
+    if (threads > 1) bytes += threads * oop * sizeof(double);
+
+    const size_t estimate = (bytes + mib - 1) / mib;
+
+    if (estimate > config.omaha_memory_mib) {
+        throw std::invalid_argument(
+            "Estimated Omaha solve size " + std::to_string(estimate) + " MiB exceeds " +
+            std::to_string(config.omaha_memory_mib) +
+            " MiB budget. Narrow ranges, simplify the tree or adjust --memory-mib.");
+    }
+}
+
+template <typename GameDeals>
+struct Tree {
+    struct alignas(64) Worker {
+        std::deque<Workspace> workspaces;
+        Values root_reach;
+        typename GameDeals::Scratch scratch;
+    };
+
+    GameDeals deals;
+    Values root_util;
+    std::vector<Worker> workers;
+    RootWorkers pool;
+
+    Tree(const Spot& spot, const SolveConfig& config, size_t threads)
+        : deals(spot, config), workers(threads), pool(threads) {}
 
     enum class Mode { Train, Average, BestResponse };
 
     // Writes one counterfactual value per hand of player. Opponent reach is
     // already included at the leaves, so opponent branches simply add.
     void walk(Node& node, Player player, const Values& own_reach, const Values& opponent_reach,
-              Mode mode, const Update* update, size_t depth, Values& node_util) {
+              Mode mode, const Update* update, size_t depth, Values& node_util, Worker& worker) {
         if (node.kind == Node::Kind::Showdown) {
-            evaluate_showdown(
-                deals.blockers[index_of(player)], deals.blockers[index_of(opponent(player))],
-                deals.groups[index_of(player)], opponent_reach, node.payoff, node_util);
+            deals.showdown(player, opponent_reach, node.payoff, node_util, worker.scratch);
             return;
         }
 
         if (node.kind == Node::Kind::Fold) {
             const double payoff = player == OOP ? node.payoff : -node.payoff;
-            deals.fold(player, opponent_reach, payoff, node_util);
+            deals.fold(player, opponent_reach, payoff, node_util, worker.scratch);
             return;
         }
 
@@ -475,7 +551,8 @@ struct Tree {
         const auto& reach = acting ? own_reach : opponent_reach;
         const auto num_actions = node.actions.size();
 
-        if (workspaces.size() <= depth) workspaces.emplace_back();
+        auto& workspaces = worker.workspaces;
+        if (workspaces.size() <= depth) workspaces.resize(depth + 1);
 
         auto& work = workspaces[depth];
         work.prepare(num_actions, reach.size(), own_reach.size());
@@ -492,16 +569,34 @@ struct Tree {
         const auto& policy = mode == Mode::Train ? node.current_strategy : work.strategy;
         std::ranges::fill(node_util, 0.0);
 
-        for (size_t action = 0; action < num_actions; action++) {
+        auto visit = [&](size_t action, Worker& owner, Values& next) {
             const auto& strategy = policy[action];
-            auto& action_util = work.action_util[action];
 
             for (size_t hand = 0; hand < reach.size(); hand++) {
-                work.next_reach[hand] = reach[hand] * strategy[hand];
+                next[hand] = reach[hand] * strategy[hand];
             }
 
-            walk(node.children[action], player, acting ? work.next_reach : own_reach,
-                 acting ? opponent_reach : work.next_reach, mode, update, depth + 1, action_util);
+            walk(node.children[action], player, acting ? next : own_reach,
+                 acting ? opponent_reach : next, mode, update, depth + 1, work.action_util[action],
+                 owner);
+        };
+
+        const bool parallel = depth == 0 && pool.size() > 1;
+
+        if (parallel) {
+            pool.run(num_actions, [&](size_t id, size_t action) {
+                auto& owner = workers[id];
+                owner.root_reach.resize(reach.size());
+                visit(action, owner, owner.root_reach);
+            });
+        }
+
+        // Combine in action order regardless of which worker finished first.
+        for (size_t action = 0; action < num_actions; action++) {
+            if (!parallel) visit(action, worker, work.next_reach);
+
+            const auto& strategy = policy[action];
+            const auto& action_util = work.action_util[action];
 
             for (size_t hand = 0; hand < node_util.size(); hand++) {
                 const double util = action_util[hand];
@@ -532,7 +627,7 @@ struct Tree {
         const auto& opp = deals.initial[index_of(opponent(player))];
 
         root_util.resize(own.size());
-        walk(root, player, own, opp, mode, update, 0, root_util);
+        walk(root, player, own, opp, mode, update, 0, root_util, workers.front());
 
         return deals.expect(root_util, player) / deals.normalizer;
     }
@@ -542,9 +637,15 @@ struct Tree {
             return;
         }
 
-        Values totals(deals.hands[index_of(node.player)].size());
+        Values totals(deals.initial[index_of(node.player)].size());
         Strategy s{history, node.player, node.actions, {}, Matrix(node.actions.size(), totals)};
         node.policy(true, s.probabilities, totals);
+
+        if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
+            deals.expand_strategy(s);
+        }
+
+        s.hands.reserve(deals.hands[index_of(node.player)].size());
 
         for (auto& h : deals.hands[index_of(node.player)]) {
             s.hands.push_back(h.name());
@@ -557,9 +658,75 @@ struct Tree {
         }
     }
 };
+
+template <typename GameDeals>
+Result train(const Spot& spot, const SolveConfig& config, Node& root) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+
+    Tree<GameDeals> tree(spot, config, std::min(config.threads, root.actions.size()));
+    root.init(tree.deals.initial);
+
+    using Mode = typename Tree<GameDeals>::Mode;
+
+    Result result{};
+    result.stats.threads = tree.pool.size();
+
+    for (int p : {0, 1}) {
+        result.stats.hands[p] = tree.deals.hands[p].size();
+        result.stats.policy_rows[p] = tree.deals.initial[p].size();
+    }
+
+    if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
+        result.stats.blocker_slots = tree.deals.slot_count();
+    }
+
+    const auto training_start = Clock::now();
+    const bool monitor = config.target_exploitability.has_value() || config.on_progress;
+
+    while (result.iterations < config.max_iterations) {
+        result.iterations++;
+        Update update(config, result.iterations);
+
+        for (Player player : {OOP, IP}) {
+            tree.evaluate(root, player, Mode::Train, &update);
+        }
+
+        if (result.iterations <= config.averaging_delay) continue;
+
+        const bool checkpoint = monitor && result.iterations % config.evaluation_interval == 0;
+
+        if (!checkpoint && result.iterations < config.max_iterations) continue;
+
+        const double oop_response = tree.evaluate(root, OOP, Mode::BestResponse);
+        const double ip_response = tree.evaluate(root, IP, Mode::BestResponse);
+        result.exploitability = std::max(0.0, (oop_response + ip_response) / 2);
+
+        if (config.on_progress) {
+            const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
+            config.on_progress({result.iterations, result.exploitability, seconds});
+        }
+
+        if (config.target_exploitability &&
+            result.exploitability <= *config.target_exploitability * spot.pot) {
+            result.target_reached = true;
+            break;
+        }
+    }
+
+    result.stats.iteration_seconds =
+        std::chrono::duration<double>(Clock::now() - training_start).count();
+    result.oop_ev = spot.pot / 2.0 + tree.evaluate(root, OOP, Mode::Average);
+    if (config.collect_strategies) {
+        tree.collect(root, "root", result);
+    }
+
+    return result;
+}
+
 }  // namespace
 
-std::vector<Chips> standard_bets(Chips pot, Chips stack) {
+std::vector<Chips> standard_bets(Chips pot, Chips stack, Game game) {
     if (pot <= 0 || stack <= 0) {
         throw std::invalid_argument("Pot and stack must be positive");
     }
@@ -569,25 +736,26 @@ std::vector<Chips> standard_bets(Chips pot, Chips stack) {
     };
 
     std::vector<Chips> bets;
+    const Chips maximum = game == Game::NLH ? stack : std::min(stack, pot);
+    const Chips cutoff = maximum == stack ? all_in_cutoff(stack) : maximum;
 
     for (auto [numerator, denominator] : pot_fractions) {
         // Round half chips up. An overbet can exceed the range of Chips before capping.
         const auto amount = (1LL * pot * numerator + denominator / 2) / denominator;
 
-        if (amount >= all_in_cutoff(stack)) break;
+        if (amount >= cutoff) break;
         if (amount == 0 || (!bets.empty() && bets.back() == amount)) continue;
 
         bets.push_back(static_cast<Chips>(amount));
     }
 
-    bets.push_back(stack);
+    bets.push_back(maximum);
 
     return bets;
 }
 
 Result solve(const Spot& spot, const SolveConfig& config) {
-    using Clock = std::chrono::steady_clock;
-    const auto start = Clock::now();
+    if (config.threads == 0) throw std::invalid_argument("Expected at least one thread");
 
     if (config.evaluation_interval <= 0 || config.averaging_delay < 0 ||
         config.averaging_delay >= config.max_iterations) {
@@ -612,6 +780,10 @@ Result solve(const Spot& spot, const SolveConfig& config) {
     std::set<Chips> seen;
 
     for (Chips b : spot.bets) {
+        if (spot.game != Game::NLH && b > spot.pot) {
+            throw std::invalid_argument("An Omaha opening bet cannot exceed the pot");
+        }
+
         if (b <= 0 || b > spot.stack || !seen.insert(b).second) {
             throw std::invalid_argument(
                 "Bets must be unique, positive and no larger than the stack");
@@ -624,50 +796,15 @@ Result solve(const Spot& spot, const SolveConfig& config) {
         }
     }
 
-    Tree tree(spot);
-    auto root = tree.open(OOP);
+    auto root = BettingTree(spot).open(OOP);
 
-    using enum Tree::Mode;
-
-    Result result{};
-    const bool monitor = config.target_exploitability.has_value() || config.on_progress;
-
-    while (result.iterations < config.max_iterations) {
-        result.iterations++;
-        Update update(config, result.iterations);
-
-        for (Player player : {OOP, IP}) {
-            tree.evaluate(root, player, Train, &update);
-        }
-
-        if (result.iterations <= config.averaging_delay) continue;
-
-        const bool checkpoint = monitor && result.iterations % config.evaluation_interval == 0;
-
-        if (!checkpoint && result.iterations < config.max_iterations) continue;
-
-        const double oop_response = tree.evaluate(root, OOP, BestResponse);
-        const double ip_response = tree.evaluate(root, IP, BestResponse);
-        result.exploitability = std::max(0.0, (oop_response + ip_response) / 2);
-
-        if (config.on_progress) {
-            const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
-            config.on_progress({result.iterations, result.exploitability, seconds});
-        }
-
-        if (config.target_exploitability &&
-            result.exploitability <= *config.target_exploitability * spot.pot) {
-            result.target_reached = true;
-            break;
-        }
+    if (spot.game == Game::NLH) {
+        return train<Deals>(spot, config, root);
     }
 
-    result.oop_ev = tree.half + tree.evaluate(root, OOP, Average);
-    if (config.collect_strategies) {
-        tree.collect(root, "root", result);
-    }
+    check_omaha_memory(spot, config, root);
 
-    return result;
+    return train<plo::Deals>(spot, config, root);
 }
 
 Result solve(const Spot& spot, IterationCount iterations) {

@@ -1,2 +1,5 @@
 CompileFlags:
-  Add: [-std=c++23]
+  # c++2b is the spelling of c++23 that older clangd versions also accept.
+  Add: [-std=c++2b]
+  # GCC only.
+  Remove: [-fno-canonical-system-headers]

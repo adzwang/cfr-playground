@@ -1,3 +1,4 @@
+#include "omaha.hpp"
 #include "solver.hpp"
 
 #include <charconv>
@@ -7,6 +8,9 @@
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+
+using river::Game;
+namespace plo = river::plo;
 
 namespace {
 
@@ -69,7 +73,7 @@ std::vector<double> ip_raise_sizes(std::string_view list) {
     std::vector<double> multiples;
 
     for (auto size : split_list(list)) {
-        if (size == "jam") continue;
+        if (size == "jam" || size == "max") continue;
 
         if (size == "click") {
             multiples.push_back(2.0);
@@ -98,6 +102,7 @@ std::vector<double> ip_raise_sizes(std::string_view list) {
 
     return multiples;
 }
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -112,22 +117,56 @@ int main(int argc, char** argv) try {
     std::string_view bet_sizes = "standard";
     river::SolveConfig config;
     bool progress = false;
+    bool count_only = false;
+    bool full_precision = false;
+    bool stats = false;
     std::vector<std::string_view> args;
 
     for (int i = 1; i < argc; i++) {
         std::string_view arg = argv[i];
 
         if (arg == "--help") {
-            std::cout << "Usage: bazel run //nlh:river -- [BOARD OOP IP POT STACK BETS ITERATIONS "
-                         "[IP_RAISES]] [options]\n"
-                         "Ranges: all, QQ+,AKs,JsJh:0.5 or @path. Bets: standard or 25,50,100.\n"
-                         "IP raises: click,2.5x,3x,4x,jam (jam always included).\n"
-                         "--target=0.001 (fraction of pot) --interval=100 --progress --summary\n"
-                         "--algorithm=cfr+|cfr|dcfr --delay=0 --linear\n";
+            std::cout
+                << "Usage: bazel run //poker:river -- [BOARD OOP IP POT STACK BETS ITERATIONS "
+                   "[IP_RAISES]] [options]\n"
+                   "--game=nlh|plo4|plo5|plo6  --memory-mib=2048 (Omaha estimate)\n"
+                   "Ranges: all, @path or exact combos like AsAhKcKd:0.5,JsJh9s9h.\n"
+                   "NLH accepts QQ+,AKs. Omaha accepts AA,QQ+&side<=8,rundown&ds.\n"
+                   "Omaha suits: ss, ds, ts, rainbow, monotone, max-suit=3, suits=22,\n"
+                   "top2=same, top2=different or pattern=abab (highest rank first).\n"
+                   "Use --count BOARD RANGE to count Omaha combos. Bets: standard or 25,50,100.\n"
+                   "IP raises: click,2.5x,3x,4x,max (legal maximum always included).\n"
+                   "--threads=1 --stats --full-precision  Omaha: --isomorphism --sparse\n"
+                   "--target=0.001 (fraction of pot) --interval=100 --progress --summary\n"
+                   "--algorithm=cfr+|cfr|dcfr --delay=0 --linear\n";
             return 0;
         }
 
-        if (arg == "--progress") {
+        if (arg == "--game=plo4") {
+            spot.game = Game::PLO4;
+        } else if (arg == "--game=plo5") {
+            spot.game = Game::PLO5;
+        } else if (arg == "--game=plo6") {
+            spot.game = Game::PLO6;
+        } else if (arg == "--game=nlh") {
+            spot.game = Game::NLH;
+        } else if (arg.starts_with("--memory-mib=")) {
+            config.omaha_memory_mib = number<size_t>(arg.substr(13));
+        } else if (arg.starts_with("--threads=")) {
+            config.threads = number<size_t>(arg.substr(10));
+        } else if (arg == "--stats") {
+            stats = true;
+        } else if (arg == "--isomorphism") {
+            config.suit_isomorphism = true;
+        } else if (arg == "--sparse") {
+            config.sparse_reach = true;
+        } else if (arg == "--no-sparse") {
+            config.sparse_reach = false;
+        } else if (arg == "--full-precision") {
+            full_precision = true;
+        } else if (arg == "--count") {
+            count_only = true;
+        } else if (arg == "--progress") {
             progress = true;
         } else if (arg == "--summary") {
             config.collect_strategies = false;
@@ -152,7 +191,36 @@ int main(int argc, char** argv) try {
         }
     }
 
-    if (args.size() == 7 || args.size() == 8) {
+    if (count_only) {
+        if (spot.game == Game::NLH || args.size() != 2) {
+            throw std::invalid_argument("Expected --count BOARD RANGE for an Omaha game");
+        }
+
+        const auto count = plo::range_size(spot.game, args[0], read_range(args[1]));
+        const auto total = plo::range_size(spot.game, args[0], "all");
+
+        std::cout << count << " of " << total << " combos (" << 100.0 * count / total << "%)\n";
+        return 0;
+    }
+
+    if (args.empty() && spot.game != Game::NLH) {
+        // Keep the same bluff catcher against aces and jacks in all three games.
+        spot.board = "2c2d6h8sTc";
+
+        switch (spot.game) {
+            case Game::PLO4:
+                spot.ranges = {"QsQh3c4c", "AsAh3h4h,JsJh3h4h"};
+                break;
+            case Game::PLO5:
+                spot.ranges = {"QsQh3c4c5s", "AsAh3h4h5d,JsJh3h4h5d"};
+                break;
+            case Game::PLO6:
+                spot.ranges = {"QsQh3c4c5s3d", "AsAh3h4h5d3s,JsJh3h4h5d3s"};
+                break;
+            case Game::NLH:
+                break;
+        }
+    } else if (args.size() == 7 || args.size() == 8) {
         spot.board = args[0];
         spot.ranges = {read_range(args[1]), read_range(args[2])};
         spot.pot = number(args[3]);
@@ -176,7 +244,7 @@ int main(int argc, char** argv) try {
     }
 
     if (bet_sizes == "standard") {
-        spot.bets = river::standard_bets(spot.pot, spot.stack);
+        spot.bets = river::standard_bets(spot.pot, spot.stack, spot.game);
     } else {
         for (auto size : split_list(bet_sizes)) {
             spot.bets.push_back(number(size));
@@ -185,10 +253,28 @@ int main(int argc, char** argv) try {
 
     auto result = river::solve(spot, config);
 
-    std::cout << std::fixed << std::setprecision(6) << "Board " << spot.board << " | pot "
-              << spot.pot << " | stack " << spot.stack << " | iterations " << result.iterations
-              << "\nOOP EV " << result.oop_ev << " | IP EV " << spot.pot - result.oop_ev
-              << " | exploitability " << result.exploitability << " chips\n";
+    if (stats) {
+        const auto& info = result.stats;
+        std::cerr << "threads=" << info.threads << " hands=" << info.hands[0] << ","
+                  << info.hands[1] << " representatives=" << info.policy_rows[0] << ","
+                  << info.policy_rows[1] << " slots=" << info.blocker_slots
+                  << " iteration_seconds=" << info.iteration_seconds << '\n';
+    }
+
+    if (spot.game == Game::PLO4) std::cout << "PLO4 | ";
+    if (spot.game == Game::PLO5) std::cout << "PLO5 | ";
+    if (spot.game == Game::PLO6) std::cout << "PLO6 | ";
+
+    if (full_precision) {
+        std::cout << std::setprecision(17);
+    } else {
+        std::cout << std::fixed << std::setprecision(6);
+    }
+
+    std::cout << "Board " << spot.board << " | pot " << spot.pot << " | stack " << spot.stack
+              << " | iterations " << result.iterations << "\nOOP EV " << result.oop_ev
+              << " | IP EV " << spot.pot - result.oop_ev << " | exploitability "
+              << result.exploitability << " chips\n";
 
     if (config.target_exploitability) {
         std::cout << (result.target_reached ? "Target reached" : "Iteration limit reached") << " | "
@@ -211,6 +297,8 @@ int main(int argc, char** argv) try {
             std::cout << '\n';
         }
     }
+
+    return 0;
 } catch (const std::exception& e) {
     std::cerr << "Error: " << e.what() << '\n';
 

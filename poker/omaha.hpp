@@ -6,6 +6,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <type_traits>
 #include <utility>
 
 namespace river::plo {
@@ -54,13 +55,16 @@ public:
     double normalizer = 0;  // Sum of weight products over disjoint deals
 
     // One per worker. Card data, blocker indices and suit groups are shared.
-    struct Scratch {
-        std::vector<double> weight_by_subset;  // Opponent weight containing each card subset
-        std::vector<double> expanded_reach;
-        double total_weight = 0;  // Each opponent hand counted once
+    template <typename Real>
+    struct ScratchFor {
+        std::vector<Real> weight_by_subset;  // Opponent weight containing each card subset
+        std::vector<Real> expanded_reach;
+        Real total_weight = 0;  // Each opponent hand counted once
 
         void reset(size_t slots);
     };
+
+    using Scratch = ScratchFor<double>;
 
     explicit Deals(const Spot& spot, const SolveConfig& config = {});
     Deals(const Spot& spot, const SolveConfig& config, std::array<Range, 2> ranges);
@@ -72,11 +76,16 @@ public:
     double expect(const std::vector<double>& values, Player player) const;
     void expand_strategy(Strategy& strategy) const;
 
-    void fold(Player player, std::span<const double> reach, double payoff, std::span<double> values,
-              Scratch& scratch) const;
+    // Deduce precision from scratch so callers can pass vectors and integer chip counts.
+    template <typename Real>
+    void fold(Player player, std::span<const std::type_identity_t<Real>> reach,
+              std::type_identity_t<Real> payoff, std::span<std::type_identity_t<Real>> values,
+              ScratchFor<Real>& scratch) const;
 
-    void showdown(Player player, std::span<const double> reach, double stake,
-                  std::span<double> values, Scratch& scratch) const;
+    template <typename Real>
+    void showdown(Player player, std::span<const std::type_identity_t<Real>> reach,
+                  std::type_identity_t<Real> stake, std::span<std::type_identity_t<Real>> values,
+                  ScratchFor<Real>& scratch) const;
 
 private:
     // A hand has at most 63 IDs. Even a full PLO6 range fits 32-bit offsets.
@@ -112,28 +121,30 @@ private:
 
     void build_blockers();
     void group_suits(std::span<const SuitPermutation> symmetries);
-    std::span<const double> expand_reach(int player, std::span<const double> reach,
-                                         Scratch& scratch) const;
+    template <typename Real>
+    std::span<const Real> expand_reach(int player, std::span<const Real> reach,
+                                       ScratchFor<Real>& scratch) const;
 
     const Row& own_row(int p, size_t index) const {
         const auto& reps = groups[p].representative;
         return blockers[p].rows[reps.empty() ? index : reps[index]];
     }
 
-    template <bool Batched>
-    void fold_dense(int player, std::span<const double> reach, double payoff,
-                    std::span<double> values, Scratch& scratch) const;
+    template <bool Batched, typename Real>
+    void fold_dense(int player, std::span<const Real> reach, Real payoff, std::span<Real> values,
+                    ScratchFor<Real>& scratch) const;
 
-    template <bool Batched>
-    void showdown_dense(int player, std::span<const double> reach, double stake,
-                        std::span<double> values, Scratch& scratch) const;
+    template <bool Batched, typename Real>
+    void showdown_dense(int player, std::span<const Real> reach, Real stake, std::span<Real> values,
+                        ScratchFor<Real>& scratch) const;
 
-    template <bool Batched = false>
-    void add_opponent_hand(int opponent, size_t hand, double weight, Scratch& scratch) const;
-    template <bool Batched = false>
-    double compatible_weight(int player, const Row& row, const Scratch& scratch) const;
-    bool sparse_terminal(int player, std::span<const double> reach, double payoff,
-                         std::span<double> values, bool showdown) const;
+    template <bool Batched = false, typename Real>
+    void add_opponent_hand(int opponent, size_t hand, Real weight, ScratchFor<Real>& scratch) const;
+    template <bool Batched = false, typename Real>
+    Real compatible_weight(int player, const Row& row, const ScratchFor<Real>& scratch) const;
+    template <typename Real>
+    bool sparse_terminal(int player, std::span<const Real> reach, Real payoff,
+                         std::span<Real> values, bool showdown) const;
 };
 
 }  // namespace river::plo

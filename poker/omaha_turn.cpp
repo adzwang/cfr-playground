@@ -149,26 +149,4 @@ Runouts::Runouts(const Spot& spot, const Deals& turn, const SolveConfig& config)
     if (rivers.empty()) throw std::invalid_argument("No legal river cards");
 }
 
-void Runouts::gather(const River& river, int player, std::span<const double> turn_reach,
-                     Workspace& work) const {
-    const auto& parent = river.parent[player];
-    auto& reach = work.reach[player];
-    reach.resize(parent.size());
-
-    for (size_t i = 0; i < parent.size(); i++)
-        reach[i] = turn_reach[parent[i]];
-}
-
-void Runouts::scatter(const River& river, int player, std::span<const double> river_values,
-                      std::span<double> turn_values, bool sampled) const {
-    const auto& parent = river.parent[player];
-    // Uniform sampling over representatives needs the inverse selection probability.
-    const double scale = sampled ? rivers.size() : 1;
-
-    for (size_t i = 0; i < parent.size(); i++) {
-        const auto h = parent[i];
-        turn_values[h] += river_values[i] * river.probability[player][i] * scale;
-    }
-}
-
 }  // namespace river::plo

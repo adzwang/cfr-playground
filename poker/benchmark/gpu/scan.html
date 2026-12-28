@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PLO4 · A blocker sweep by hand</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: auto; padding: 2rem 1rem; max-width: 60rem; background: #f6f5ee; color: #182f30;
+         font: 1rem/1.5 system-ui, sans-serif; font-variant-numeric: tabular-nums }
+  h1 { font-size: clamp(1.6rem, 4vw, 2.4rem); margin: 0 }
+  h2 { font-size: 1.14rem; margin: 1.5rem 0 .5rem }
+  p { max-width: 76ch; margin: .5rem 0 1rem }
+  .scroll { overflow-x: auto; border-radius: .6rem; background: white }
+  table { width: 100%; border-collapse: collapse; text-align: right; white-space: nowrap }
+  th, td { padding: .5rem .7rem; border-bottom: 1px solid #d9e3e1 }
+  th:first-child, td:first-child { text-align: left }
+  th { font-size: .87rem; color: #435959 }
+  .boundary { border-bottom: 2px solid #24715a }
+  .win { background: #e2f4ed }
+  .loss { background: #ffebe0 }
+  .tie { background: #e7ecf6 }
+  code, output { font: bold 1rem/1.6 ui-monospace, monospace }
+  input { width: 6rem; accent-color: #126249; vertical-align: middle }
+  button { border: 1px solid #447464; border-radius: .4em; color: #195841; padding: .4em .9em;
+           background: white; cursor: pointer; font: inherit }
+  #result { display: block; background: #193e36; color: white; padding: .9rem; border-radius: .6rem }
+</style>
+
+<h1>A blocker sweep by hand</h1>
+<p>PLO4 · Board <code>2c 4d 6h 8s Tc</code> · Hero <code>As Ks Th Qd</code> has a pair of tens.
+The opponent hands are sorted from weakest to strongest. Each slider changes the opponent's
+reach for one combo at this showdown.</p>
+<h2>1. Build four running sums</h2>
+<p>Each column adds only hands containing its cards. Only As and Ks from our hand
+appear in this example. Try moving the slider for the second hand. It changes all
+four sums, yet our payoff stays put.</p>
+<div class="scroll">
+<table>
+  <thead>
+    <tr><th>Opponent</th><th>Against us</th><th>Reach</th><th>All</th><th>As</th><th>Ks</th><th>AsKs</th></tr>
+  </thead>
+  <tbody id="hands"></tbody>
+</table>
+</div>
+<p><button id="reset">Reset reaches</button> The two lines mark the start and end of the tie group.</p>
+
+<h2>2. Read the sums at the two boundaries</h2>
+<p>The row before the tie gives the weaker hands. Subtract the row through the tie
+from the last row to get stronger hands. A hand containing both As and Ks was
+subtracted twice, so we add it back once.</p>
+<div class="scroll">
+<table>
+  <thead>
+    <tr><th>Opponent strength</th><th>All</th><th>− As</th><th>− Ks</th><th>+ AsKs</th><th>Compatible</th></tr>
+  </thead>
+  <tbody id="totals"></tbody>
+</table>
+</div>
+<h2>3. Compute this hand's counterfactual value</h2>
+<output id="result" aria-live="polite"></output>
+<p>The stake is 50 chips. This value includes the opponent's reach. We haven't divided
+by the compatible reach or multiplied by our own reach.</p>
+
+<script>
+  // Ranks for this fixed board were checked with the C++ Omaha evaluator.
+  const hands = [
+    ["AdKdQhJc", -1, 4], ["AsKsJd9c", -1, 2],
+    ["Ah8c7dQs", -1, 5], ["As8dKh3c", -1, 1],
+    ["AdKcTsQh",  0, 3],
+    ["AsKsTd8h",  1, 6], ["AhKhTd8c",  1, 7]
+  ];
+  const table = document.getElementById("hands");
+  const fmt = n => (n / 10).toFixed(1);
+
+  // Integer tenths keep the arithmetic exact while dragging.
+  function scan(weights) {
+    const prefix = [[0, 0, 0, 0]];
+    for (const [i, [cards]] of hands.entries()) {
+      const a = cards.includes("As");
+      const k = cards.includes("Ks");
+      const included = [true, a, k, a && k];
+      prefix.push(prefix[i].map((v, j) => v + (included[j] ? weights[i] : 0)));
+    }
+    const weaker = prefix[hands.findIndex(h => h[1] >= 0)];
+    const throughTies = prefix[hands.findIndex(h => h[1] > 0)];
+    const stronger = prefix.at(-1).map((v, j) => v - throughTies[j]);
+    return {prefix, weaker, stronger};
+  }
+
+  function compatible([all, a, k, both]) {
+    return all - a - k + both;
+  }
+
+  function render() {
+    const weights = sliders.map(s => Number(s.value));
+    const {prefix, weaker, stronger} = scan(weights);
+    hands.forEach((_, i) => {
+      const cells = table.rows[i].cells;
+      cells[2].querySelector("output").textContent = fmt(weights[i]);
+      prefix[i + 1].forEach((n, j) => cells[3 + j].textContent = fmt(n));
+    });
+    const row = (label, sums) => '<tr><td>' + label + '</td>' +
+      [...sums, compatible(sums)].map(n => '<td>' + fmt(n) + '</td>').join('') + '</tr>';
+    document.getElementById("totals").innerHTML = row("Weaker", weaker) + row("Stronger", stronger);
+    const w = compatible(weaker);
+    const l = compatible(stronger);
+    document.getElementById("result").textContent =
+      '50 × (' + fmt(w) + ' − ' + fmt(l) + ') = ' + 5 * (w - l) + ' chips';
+  }
+
+  const sliders = hands.map(([cards, rank, initial], i) => {
+    const row = table.insertRow();
+    const blocked = cards.includes("As") || cards.includes("Ks");
+    row.className = blocked ? "" : ["win", "tie", "loss"][rank + 1];
+    if (rank !== hands[i + 1]?.[1] && i + 1 < hands.length) row.classList.add("boundary");
+    row.insertCell().innerHTML = '<code>' + cards + '</code>';
+    row.insertCell().textContent = blocked ? "Blocked" : ["Weaker", "Tie", "Stronger"][rank + 1];
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.max = 10;
+    slider.value = initial;
+    slider.setAttribute("aria-label", "Reach in tenths for " + cards);
+    slider.oninput = render;
+    row.insertCell().append(slider, " ", document.createElement("output"));
+    for (let j = 0; j < 4; j++) row.insertCell();
+    return slider;
+  });
+  document.getElementById("reset").onclick = () => {
+    sliders.forEach((s, i) => s.value = hands[i][2]);
+    render();
+  };
+  render();
+</script>
+</html>

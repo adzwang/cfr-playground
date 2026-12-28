@@ -29,9 +29,13 @@ def main():
     parser.add_argument("--case", choices=CASES, default="plo6")
     parser.add_argument("--iterations", type=int, default=40)
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--fp32", action="store_true", help="Train in single precision")
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 2, 4, 6])
-    parser.add_argument("--compare", action="store_true",
-                        help="Also time sparse sweeps and suit grouping")
+    modes_group = parser.add_mutually_exclusive_group()
+    modes_group.add_argument("--compare", action="store_true",
+                             help="Also time sparse sweeps and suit grouping")
+    modes_group.add_argument("--isomorphism", action="store_true",
+                             help="Only time the suit-grouped solve")
     args = parser.parse_args()
 
     if min(args.repeat, args.iterations, *args.threads) < 1:
@@ -40,10 +44,16 @@ def main():
         parser.error("Build the release binary with bazel build //poker:river")
 
     modes = {"dense": []}
-    if args.compare:
+    if args.isomorphism:
+        modes = {"grouped": ["--isomorphism"]}
+    elif args.compare:
         modes.update({"sparse": ["--sparse"], "grouped": ["--isomorphism"]})
 
     jobs = [(name, t) for name in modes for t in dict.fromkeys(args.threads)]
+    if args.fp32:
+        for flags in modes.values():
+            flags.append("--fp32")
+    precision = "FP32" if args.fp32 else "FP64"
     results = {job: [] for job in jobs}
     reference = {}
 
@@ -58,7 +68,7 @@ def main():
             results[name, threads].append(sample)
         jobs = jobs[1:] + jobs[:1]
 
-    print(f"{args.case} | {args.iterations} DCFR iterations | medians over {args.repeat} runs")
+    print(f"{args.case} | {precision} | {args.iterations} DCFR iterations | medians over {args.repeat} runs")
     print("mode      threads   wall ms    loop ms   hands        representatives   slots")
     for (name, _), runs in results.items():
         wall = median(row[0] for row in runs)

@@ -106,7 +106,7 @@ bool Deals::remove_dead_hands() {
         scratch.reset(slots);
 
         for (size_t j = 0; j < hands[1 - p].size(); j++) {
-            add_opponent_hand(1 - p, j, 1, scratch);
+            add_opponent_hand(1 - p, j, 1.0, scratch);
         }
 
         initial[p].reserve(hands[p].size());
@@ -222,9 +222,10 @@ void Deals::build_blockers() {
     long_rows = entries >= 2 * subset_batch_size * (hands[0].size() + hands[1].size());
 }
 
-void Deals::Scratch::reset(size_t slots) {
+template <typename Real>
+void Deals::ScratchFor<Real>::reset(size_t slots) {
     total_weight = 0;
-    weight_by_subset.assign(slots, 0.0);
+    weight_by_subset.assign(slots, Real{0});
 }
 
 // Include one opponent combo in the current sweep. Its weight contributes
@@ -232,9 +233,9 @@ void Deals::Scratch::reset(size_t slots) {
 // AsKsQhJh adds its weight to As, Ks and AsKs (among others). compatible_weight()
 // uses those three entries to remove a combo sharing As and Ks exactly once.
 // Setup passes 1 to count legal deals. At a leaf the weight is opponent reach.
-template <bool Batched>
-[[gnu::always_inline]] inline void Deals::add_opponent_hand(int opponent, size_t hand,
-                                                            double weight, Scratch& scratch) const {
+template <bool Batched, typename Real>
+[[gnu::always_inline]] inline void Deals::add_opponent_hand(int opponent, size_t hand, Real weight,
+                                                            ScratchFor<Real>& scratch) const {
     if (weight == 0) return;
 
     const auto& table = blockers[opponent];
@@ -246,13 +247,13 @@ template <bool Batched>
                              [&](unsigned subset) { scratch.weight_by_subset[subset] += weight; });
 }
 
-template <bool Batched>
-[[gnu::always_inline]] inline double Deals::compatible_weight(int player, const Row& row,
-                                                              const Scratch& scratch) const {
+template <bool Batched, typename Real>
+[[gnu::always_inline]] inline Real Deals::compatible_weight(int player, const Row& row,
+                                                            const ScratchFor<Real>& scratch) const {
     if (scratch.total_weight == 0) return 0;
 
     const auto& ids = *blockers[player].ids;
-    double result = scratch.total_weight;
+    Real result = scratch.total_weight;
 
     // With k shared cards the contribution is (1 - 1)^k, zero for every k > 0.
     for_each_subset<Batched>(ids, row.begin, row.even,
@@ -261,7 +262,7 @@ template <bool Batched>
     for_each_subset<Batched>(ids, row.even, row.end,
                              [&](unsigned subset) { result += scratch.weight_by_subset[subset]; });
 
-    return std::max(0.0, result);
+    return std::max(Real{0}, result);
 }
 
 double Deals::expect(const std::vector<double>& values, Player player) const {
@@ -283,8 +284,9 @@ double Deals::expect(const std::vector<double>& values, Player player) const {
 
 // When very few opponent combos can reach a leaf, direct mask comparisons
 // avoid clearing and reading the entire subset table. Never drop a tiny reach.
-bool Deals::sparse_terminal(int p, std::span<const double> reach, double payoff,
-                            std::span<double> values, bool showdown) const {
+template <typename Real>
+bool Deals::sparse_terminal(int p, std::span<const Real> reach, Real payoff, std::span<Real> values,
+                            bool showdown) const {
     std::array<size_t, 4> active;
     size_t count = 0;
 
@@ -301,7 +303,7 @@ bool Deals::sparse_terminal(int p, std::span<const double> reach, double payoff,
 
     for (size_t i = 0; i < values.size(); i++) {
         const auto& own = own_row(p, i);
-        double sum = 0;
+        Real sum = 0;
 
         for (size_t k = 0; k < count; k++) {
             const auto j = active[k];
@@ -320,8 +322,10 @@ bool Deals::sparse_terminal(int p, std::span<const double> reach, double payoff,
     return true;
 }
 
-void Deals::fold(Player player, std::span<const double> reach, double payoff,
-                 std::span<double> values, Scratch& scratch) const {
+template <typename Real>
+void Deals::fold(Player player, std::span<const std::type_identity_t<Real>> reach,
+                 std::type_identity_t<Real> payoff, std::span<std::type_identity_t<Real>> values,
+                 ScratchFor<Real>& scratch) const {
     const int p = std::to_underlying(player);
     reach = expand_reach(1 - p, reach, scratch);
     if (sparse && sparse_terminal(p, reach, payoff, values, false)) return;
@@ -332,9 +336,9 @@ void Deals::fold(Player player, std::span<const double> reach, double payoff,
         fold_dense<false>(p, reach, payoff, values, scratch);
 }
 
-template <bool Batched>
-void Deals::fold_dense(int p, std::span<const double> reach, double payoff,
-                       std::span<double> values, Scratch& scratch) const {
+template <bool Batched, typename Real>
+void Deals::fold_dense(int p, std::span<const Real> reach, Real payoff, std::span<Real> values,
+                       ScratchFor<Real>& scratch) const {
     scratch.reset(slots);
 
     for (size_t j = 0; j < reach.size(); j++) {
@@ -346,8 +350,10 @@ void Deals::fold_dense(int p, std::span<const double> reach, double payoff,
     }
 }
 
-void Deals::showdown(Player player, std::span<const double> reach, double stake,
-                     std::span<double> values, Scratch& scratch) const {
+template <typename Real>
+void Deals::showdown(Player player, std::span<const std::type_identity_t<Real>> reach,
+                     std::type_identity_t<Real> stake, std::span<std::type_identity_t<Real>> values,
+                     ScratchFor<Real>& scratch) const {
     const int p = std::to_underlying(player);
     reach = expand_reach(1 - p, reach, scratch);
     if (sparse && sparse_terminal(p, reach, stake, values, true)) return;
@@ -358,9 +364,9 @@ void Deals::showdown(Player player, std::span<const double> reach, double stake,
         showdown_dense<false>(p, reach, stake, values, scratch);
 }
 
-template <bool Batched>
-void Deals::showdown_dense(int p, std::span<const double> reach, double stake,
-                           std::span<double> values, Scratch& scratch) const {
+template <bool Batched, typename Real>
+void Deals::showdown_dense(int p, std::span<const Real> reach, Real stake, std::span<Real> values,
+                           ScratchFor<Real>& scratch) const {
     const auto& opponents = blockers[1 - p].rows;
 
     // Strict comparisons keep ties out of both sweeps.
@@ -392,5 +398,14 @@ void Deals::showdown_dense(int p, std::span<const double> reach, double stake,
         values[i] -= stake * compatible_weight<Batched>(p, own, scratch);
     }
 }
+
+template void Deals::fold<float>(Player, std::span<const float>, float, std::span<float>,
+                                 ScratchFor<float>&) const;
+template void Deals::fold<double>(Player, std::span<const double>, double, std::span<double>,
+                                  Scratch&) const;
+template void Deals::showdown<float>(Player, std::span<const float>, float, std::span<float>,
+                                     ScratchFor<float>&) const;
+template void Deals::showdown<double>(Player, std::span<const double>, double, std::span<double>,
+                                      Scratch&) const;
 
 }  // namespace river::plo

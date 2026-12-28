@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <exception>
 #include <functional>
@@ -9,7 +10,7 @@
 
 namespace river {
 
-// The caller is worker zero. Each job owns one root action's subtree.
+// The caller is worker zero. Each job owns one independent subtree.
 // Finish the entire batch before the other player's CFR pass can start.
 class RootWorkers {
 public:
@@ -30,12 +31,12 @@ public:
 
     size_t size() const { return threads.size() + 1; }
 
-    void run(size_t actions, std::function<void(size_t, size_t)> task) {
+    void run(size_t jobs, std::function<void(size_t, size_t)> task) {
         std::unique_lock lock(mutex);
         job = std::move(task);
         error = nullptr;
-        next = 0;
-        end = actions;
+        next.store(0, std::memory_order_relaxed);
+        end = jobs;
         pending = threads.size();
         generation++;
         ready.notify_all();
@@ -49,28 +50,29 @@ public:
 
 private:
     void consume(size_t id, std::unique_lock<std::mutex>& lock) {
-        while (next < end) {
-            const size_t action = next++;
-            lock.unlock();
-
-            try {
-                job(id, action);
-            } catch (...) {
-                lock.lock();
-                error = std::current_exception();
-                next = end;
-                return;
+        // The mutex publishes the batch and joins all writes at completion.
+        // The counter only needs to hand out a unique ticket to each worker.
+        lock.unlock();
+        try {
+            while (true) {
+                const size_t ticket = next.fetch_add(1, std::memory_order_relaxed);
+                if (ticket >= end) break;
+                job(id, ticket);
             }
-
+        } catch (...) {
+            next.store(end, std::memory_order_relaxed);
             lock.lock();
+            error = std::current_exception();
+            return;
         }
+        lock.lock();
     }
 
     std::mutex mutex;
     std::condition_variable_any ready;
     std::condition_variable finished;
     size_t generation = 0;
-    size_t next = 0;
+    std::atomic<size_t> next{0};
     size_t end = 0;
     size_t pending = 0;
     std::function<void(size_t, size_t)> job;

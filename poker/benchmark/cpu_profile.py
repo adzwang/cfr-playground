@@ -56,6 +56,8 @@ def main(cases=None, arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
     if cases:
         parser.add_argument("--case", choices=cases, default="plo6")
+        parser.add_argument("--isomorphism", action="store_true", help="Group equivalent suits")
+        parser.add_argument("--fp32", action="store_true", help="Train in single precision")
     parser.add_argument("--iterations", type=int, default=40 if cases else 2000)
     parser.add_argument("--algorithm", choices=["cfr", "cfr+", "dcfr"], default="dcfr")
     parser.add_argument("--output", type=Path, help="New directory for binary and reports")
@@ -96,6 +98,10 @@ def main(cases=None, arguments=None):
     if cases:
         run = [binary, *arguments(args.case, args.iterations)]
         run[-2] = f"--algorithm={args.algorithm}"
+        if args.isomorphism:
+            run.append("--isomorphism")
+        if args.fp32:
+            run.append("--fp32")
 
     version = subprocess.check_output([compiler, "--version"], text=True).splitlines()[0]
     metadata = [platform.platform(), version, shlex.join(map(str, build)),

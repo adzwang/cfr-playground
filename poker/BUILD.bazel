@@ -23,6 +23,7 @@ cc_library(
         "omaha_turn.hpp",
         "root_workers.hpp",
         "solver.cpp",
+        "traversal_plan.hpp",
     ],
     hdrs = [
         "omaha.hpp",

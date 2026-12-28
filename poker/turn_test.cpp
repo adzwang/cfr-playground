@@ -193,6 +193,79 @@ TEST(Turn, SeededSamplingAndExactReportsDoNotDependOnWorkers) {
     EXPECT_NE(serial.oop_ev, solve(spot, config).oop_ev);
 }
 
+TEST(Turn, SplitCheckAndRaiseSubtreesPreserveEveryPolicy) {
+    Spot spot{"AcKc8d7d", {"AsKsQsJs,AhKhQhJh", "AsTs9s8s,AhTh9h8h,2c3c4d5d"}, 100, 200, {25, 100}};
+    spot.game = Game::PLO4;
+
+    SolveConfig config;
+    config.max_iterations = 7;
+    config.suit_isomorphism = true;
+    config.sparse_reach = true;
+    config.on_progress = [](const Progress&) {};
+    config.evaluation_interval = 2;
+
+    for (bool sampled : {false, true}) {
+        SCOPED_TRACE(sampled);
+        config.sample_rivers = sampled;
+        config.threads = 1;
+        const auto serial = solve(spot, config);
+
+        // More workers than the three root actions. Both IP and OOP can
+        // re-raise and their reach vectors have different lengths.
+        config.threads = 8;
+        const auto parallel = solve(spot, config);
+        EXPECT_EQ(parallel.stats.threads, 5u);
+        EXPECT_EQ(parallel.oop_ev, serial.oop_ev);
+        EXPECT_EQ(parallel.exploitability, serial.exploitability);
+        ASSERT_EQ(parallel.strategies.size(), serial.strategies.size());
+
+        for (size_t i = 0; i < serial.strategies.size(); i++) {
+            const auto& expected = serial.strategies[i];
+            const auto& actual = parallel.strategies[i];
+            ASSERT_EQ(actual.history, expected.history);
+            ASSERT_EQ(actual.probabilities, expected.probabilities) << expected.history;
+        }
+    }
+}
+
+TEST(Turn, FloatTrainingUsesHalfTheStorageAndDoubleEvaluation) {
+    for (Game game : {Game::PLO4, Game::PLO5, Game::PLO6}) {
+        auto spot = heads_up(game);
+        SolveConfig config;
+        config.algorithm = Algorithm::DCFR;
+        config.max_iterations = 12;
+        config.evaluation_interval = 3;
+        config.on_progress = [](const Progress& p) {
+            EXPECT_TRUE(std::isfinite(p.exploitability));
+        };
+
+        const auto baseline = solve(spot, config);
+        config.fp32 = true;
+        const auto serial = solve(spot, config);
+        EXPECT_EQ(baseline.stats.training_cells, serial.stats.training_cells);
+        EXPECT_GT(serial.stats.training_bytes, 0u);
+        EXPECT_EQ(baseline.stats.training_bytes, 2 * serial.stats.training_bytes);
+
+        config.threads = 3;
+        const auto parallel = solve(spot, config);
+        EXPECT_EQ(serial.oop_ev, parallel.oop_ev);
+        EXPECT_EQ(serial.exploitability, parallel.exploitability);
+        ASSERT_EQ(serial.strategies.size(), parallel.strategies.size());
+        for (size_t i = 0; i < serial.strategies.size(); i++) {
+            const auto& policy = serial.strategies[i].probabilities;
+            ASSERT_EQ(policy, parallel.strategies[i].probabilities);
+
+            // These fixtures have exactly one surviving hand per seat.
+            double total = 0;
+            for (const auto& row : policy) {
+                ASSERT_EQ(row.size(), 1u);
+                total += row[0];
+            }
+            EXPECT_NEAR(total, 1.0, 1e-12);
+        }
+    }
+}
+
 TEST(Turn, RangeCountsAndMemoryGuard) {
     auto spot = heads_up();
     EXPECT_EQ(plo::range_size(spot.game, spot.board, "all"), 194580u);

@@ -98,12 +98,13 @@ struct SolveConfig {
     bool linear_averaging = false;
     bool collect_strategies = true;
     std::function<void(const Progress&)> on_progress;
-    size_t threads = 1;             // Includes the calling thread, bounded by the root action count
-    bool suit_isomorphism = false;  // PLO only, canonicalise suits and group equivalent hands
-    bool sparse_reach = false;      // PLO terminal shortcut for very few live opponent hands
+    size_t threads = 1;              // Includes the caller. Turn solves can split after a check.
+    bool suit_isomorphism = false;   // PLO only, canonicalise suits and group equivalent hands
+    bool sparse_reach = false;       // PLO terminal shortcut for very few live opponent hands
     size_t omaha_memory_mib = 2048;  // Budget for the estimated dense solve size
     bool sample_rivers = false;      // One public river orbit per training iteration
     std::uint32_t seed = 1;
+    bool fp32 = false;  // Omaha training only. Evaluate and export in double precision.
 };
 
 struct SolveStats {
@@ -115,7 +116,8 @@ struct SolveStats {
     std::string canonical_board;   // Canonical board for river-only Omaha solves
     size_t legal_rivers = 0;       // River cards possible for at least one deal
     size_t river_representatives = 0;
-    size_t training_cells = 0;  // Number of doubles per persistent training array
+    size_t training_cells = 0;  // Entries per persistent training array
+    size_t training_bytes = 0;  // All three persistent arrays
     bool reused = false;        // An earlier spot in this batch supplied the solution
 };
 

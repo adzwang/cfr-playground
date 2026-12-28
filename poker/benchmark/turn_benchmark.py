@@ -7,7 +7,7 @@ from statistics import median
 import subprocess
 import time
 
-from omaha_cases import arguments
+from omaha_cases import CASES, arguments
 
 
 def measure(binary, case, iterations, flags):
@@ -28,9 +28,11 @@ def measure(binary, case, iterations, flags):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("bazel-bin/poker/river"))
-    parser.add_argument("--case", choices=["turn4", "turn5", "turn6"], default="turn4")
+    turns = [case for case in CASES if case.startswith("turn")]
+    parser.add_argument("--case", choices=turns, default="turn4")
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--fp32", action="store_true", help="Train in single precision")
     parser.add_argument("--threads", type=int, default=1)
     args = parser.parse_args()
     if min(args.iterations, args.repeat, args.threads) < 1:
@@ -43,6 +45,10 @@ def main():
     modes = {"exact": [], "grouped": ["--isomorphism"],
              "sampled": ["--sample-rivers", "--seed=7"],
              "both": ["--isomorphism", "--sample-rivers", "--seed=7"]}
+    if args.fp32:
+        for flags in modes.values():
+            flags.append("--fp32")
+    precision = "FP32" if args.fp32 else "FP64"
     results = {name: [] for name in modes}
     order = list(modes)
     for _ in range(args.repeat):
@@ -51,7 +57,7 @@ def main():
             results[name].append(measure(args.binary, args.case, args.iterations, flags))
         order = order[1:] + order[:1]
 
-    print(f"{args.case} | {args.iterations} DCFR iterations | medians of {args.repeat}")
+    print(f"{args.case} | {precision} | {args.iterations} DCFR iterations | medians of {args.repeat}")
     print("mode       wall ms   loop ms  peak MiB  CFR MiB  rivers  exploitability (chips)")
     for name, samples in results.items():
         wall, loop, peak, storage, count, gap = map(median, zip(*samples))

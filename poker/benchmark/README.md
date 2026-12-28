@@ -71,8 +71,18 @@ perf stat -r 5 -e cycles:u,instructions:u,branches:u,branch-misses:u,cache-refer
 
 ## Two-street measurements
 
+See the [turn experiments](turn_experiments.md) for the earlier precision
+and traversal experiments. The [flat execution tree](../turn.md#memory-layout-and-precision)
+is now used in all CPU solves. The scripts `turn_benchmark.py`, `omaha_benchmark.py`
+and `omaha_profile.py` accept `--fp32` for single-precision training.
+
+The optional [NVIDIA GPU benchmark](gpu/README.md) runs the entire DCFR
+training loop on the GPU for small turn ranges. Its runner builds the CPU
+library through Bazel. The regular solver and tests have no CUDA dependency.
+
 Run these commands on Linux with GNU time installed. The benchmark uses the
-same executable as the river CLI. Choose `turn4`, `turn5` or `turn6`.
+same executable as the river CLI. Choose `turn4`, `turn5` or `turn6` for the
+small pot-only trees.
 
 ```sh
 bazel build //poker:turn
@@ -80,15 +90,32 @@ python3 -B poker/benchmark/turn_benchmark.py --case turn5 --iterations 100 --rep
 python3 -B poker/benchmark/omaha_profile.py --case turn5 --iterations 260
 ```
 
-The benchmark rotates the order of exact, suit-grouped, sampled and combined
-solves. See [omaha_cases.py](omaha_cases.py) for the weighted ranges and
-menus. All four modes use a 100-chip pot on `AcKc8c7c`, 400 behind and
-pot-sized bets and raises. The board deliberately permits suit grouping.
+For the expanded PLO4 tree, use `turn4-full` on `AcKc8c7c` or
+`turn4-full-mixed` on `AcKd8c7h`. Both use `AKQJ&ds` against `QJT9&ds`,
+100 in the pot, 400 behind, standard turn openings and repeated raises,
+and pot-sized river openings. The first board permits suit grouping.
+The second keeps all 48 river cards distinct.
+
+```sh
+python3 -B poker/benchmark/omaha_profile.py --case turn4-full --isomorphism --iterations 350
+python3 -B poker/benchmark/omaha_profile.py --case turn4-full-mixed --isomorphism --iterations 150
+python3 -B poker/benchmark/omaha_benchmark.py --case turn4-full --isomorphism --threads 1 2 4 6 --iterations 40
+python3 -B poker/benchmark/omaha_benchmark.py --case turn4-full-mixed --isomorphism --threads 1 2 4 6 --iterations 20
+python3 -B poker/benchmark/turn_benchmark.py --case turn4-full-mixed --fp32 --threads 12 --iterations 100
+```
+
+The first two commands profile one thread with gprof. These run lengths
+give each profile several hundred samples on a Ryzen 5 5600X. The next
+two commands time the release binary, checking that EV and exploitability
+match across thread counts. Divide loop time by iterations to compare boards.
+
+`turn_benchmark.py` rotates the order of exact, suit-grouped, sampled and
+combined solves. See [omaha_cases.py](omaha_cases.py) for ranges and menus.
 
 * Wall time includes startup and final evaluation. Loop time includes the
   best-response checks. The last check always covers every possible river.
 * Peak MiB is the highest resident set reported by GNU time. CFR MiB counts
-  the three persistent double arrays. The benchmark omits strategy export.
+  the three persistent training arrays. The benchmark omits strategy export.
 * Rivers counts trained representative subtrees per chance node.
 * Exploitability is in chips. The same number of sampled iterations can
   produce a much less accurate strategy. To compare time to a target use

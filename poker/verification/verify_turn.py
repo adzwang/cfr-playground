@@ -143,6 +143,7 @@ def main():
             {"KcQcQsJd9d5s": 1, "AhAdTs9s6h4d": 0.25, "7c6c8h8d4c9s": 0.7},
             {"KcJcAsQd9h4s": 0.4, "QcTcKhKs6d4h": 1, "AsQhJhTh9h3d": 1})]
         check(args.binary, k, "AcKd8c7h", weights, ["--algorithm=dcfr"])
+        check(args.binary, k, "AcKd8c7h", weights, ["--algorithm=dcfr", "--fp32", "--threads=3"])
         check(args.binary, k, "AcKd8c7h", weights,
               ["--sample-rivers", "--seed=9", "--threads=2", "--sparse"])
 
@@ -160,6 +161,8 @@ def main():
             three_suits.append({base[:2 * k].replace("s", suit): 1 for suit in "dhs"})
         check(args.binary, k, "AcKc8c7c", three_suits,
               ["--isomorphism", "--sample-rivers", "--seed=22"])
+        check(args.binary, k, "AcKc8c7c", three_suits,
+              ["--fp32", "--isomorphism", "--sample-rivers", "--seed=22", "--sparse"])
 
 
 if __name__ == "__main__":

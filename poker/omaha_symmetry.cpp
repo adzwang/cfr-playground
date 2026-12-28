@@ -216,8 +216,9 @@ void Deals::group_suits(std::span<const SuitPermutation> symmetries) {
     }
 }
 
-std::span<const double> Deals::expand_reach(int p, std::span<const double> reach,
-                                            Scratch& scratch) const {
+template <typename Real>
+std::span<const Real> Deals::expand_reach(int p, std::span<const Real> reach,
+                                          ScratchFor<Real>& scratch) const {
     const auto& map = groups[p].group_of;
     if (map.empty()) return reach;
 
@@ -227,6 +228,10 @@ std::span<const double> Deals::expand_reach(int p, std::span<const double> reach
 
     return scratch.expanded_reach;
 }
+
+template std::span<const float> Deals::expand_reach(int, std::span<const float>,
+                                                    ScratchFor<float>&) const;
+template std::span<const double> Deals::expand_reach(int, std::span<const double>, Scratch&) const;
 
 void Deals::expand_strategy(Strategy& strategy) const {
     const auto& map = groups[std::to_underlying(strategy.player)].group_of;

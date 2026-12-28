@@ -137,6 +137,42 @@ members survive in each river group and averages their contributions
 back into the turn group. Export restores all original suits and cards.
 Cross-spot reuse in `solve_batch` currently applies to river-only solves.
 
+## Memory layout and precision
+
+The solver builds one labeled betting template per history ending in a
+river deal. It then flattens the expanded tree into a single vector of
+[`ExecutionNode` records](betting_tree.hpp). Siblings sit next to each
+other. Child `a` is at index `first_child + a`. A record uses 32 bytes on
+x86-64. The strings and child vectors live only in the templates.
+
+At each decision the policy, regrets and cumulative strategy use three
+separate arrays. Each uses the same index `offset + a * hands + h` for
+action `a` and hand `h`. The inner loop reads adjacent hands. With
+`--fp32`, a 64-byte cache line holds 16 consecutive entries of one array.
+The default double precision holds eight. Evaluation and strategy export
+use doubles in both cases. See the [Omaha options](omaha.md) for details.
+
+## Parallel traversal
+
+`--threads=N` includes the calling thread. With six turn bet sizes the
+solver allows up to 13 workers, one for each opening bet by either seat
+plus the check-through. The number of jobs can be larger. A small tree
+may run faster on fewer threads.
+
+[TraversalPlan](traversal_plan.hpp) estimates branch sizes by counting
+nodes with one river template per history. It splits large turn decisions
+into smaller subtrees, including IP's choices after OOP checks. It stops
+at chance nodes so a worker always sums a given history's rivers in order.
+The plan is built once and reused for both seats and for best responses.
+
+For each pass, the caller computes reach vectors down to the split points.
+Workers claim the largest remaining jobs first. Each writes a distinct
+action value vector and owns the CFR updates in its subtree. Only the job
+counter uses relaxed atomic ordering. The pool mutex publishes the prepared
+inputs and synchronizes completion. The caller then combines child values
+in the original action order and updates parents before starting the next
+pass. The one-thread path keeps the normal depth-first traversal.
+
 ## Code and verification
 
 * [betting_tree.cpp](betting_tree.cpp) builds the betting rounds and creates
@@ -146,7 +182,7 @@ Cross-spot reuse in `solve_batch` currently applies to river-only solves.
   the same immutable subset ID arrays.
 * [solver.cpp](solver.cpp) assigns each history and river representative
   independent training storage. It runs the same traversal for training,
-  average policy evaluation and best responses. Workers split root actions.
+  average policy evaluation and best responses.
 * [verify_turn.py](verification/verify_turn.py) independently enumerates
   private deals and legal cards, reconstructs the standard and pot-only menus and
   computes EV and best responses from the printed strategy. A best response

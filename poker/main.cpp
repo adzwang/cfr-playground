@@ -138,7 +138,7 @@ int main(int argc, char** argv) try {
                    "Raises: click,2.5x,3x,4x,max (legal maximum always included).\n"
                    "Both seats at every turn raise, IP facing a lead on the river.\n"
                    "click or 2x repeats the last increment. Larger sizes multiply the total.\n"
-                   "--threads=1 --stats --full-precision  Omaha: --isomorphism --sparse\n"
+                   "--threads=1 --stats --full-precision  Omaha: --isomorphism --sparse --fp32\n"
                    "--target=0.001 (fraction of pot) --interval=100 --progress --summary\n"
                    "--algorithm=cfr+|cfr|dcfr --delay=0 --linear\n"
                    "Four board cards select Omaha turn. --river-bets=pot|standard|25,50,100\n"
@@ -154,6 +154,8 @@ int main(int argc, char** argv) try {
             spot.game = Game::PLO6;
         } else if (arg == "--game=nlh") {
             spot.game = Game::NLH;
+        } else if (arg == "--fp32") {
+            config.fp32 = true;
         } else if (arg == "--sample-rivers") {
             config.sample_rivers = true;
         } else if (arg.starts_with("--seed=")) {
@@ -276,10 +278,14 @@ int main(int argc, char** argv) try {
                   << info.hands[1] << " representatives=" << info.policy_rows[0] << ","
                   << info.policy_rows[1] << " slots=" << info.blocker_slots
                   << " iteration_seconds=" << info.iteration_seconds;
+        if (config.fp32) {
+            std::cerr << " training=fp32";
+            if (!info.legal_rivers) std::cerr << " training_bytes=" << info.training_bytes;
+        }
         if (info.legal_rivers) {
             std::cerr << " rivers=" << info.legal_rivers
                       << " river_representatives=" << info.river_representatives
-                      << " training_bytes=" << info.training_cells * 3 * sizeof(double)
+                      << " training_bytes=" << info.training_bytes
                       << " chance=" << (config.sample_rivers ? "sampled" : "exact");
         }
         if (!info.canonical_board.empty()) std::cerr << " canonical_board=" << info.canonical_board;

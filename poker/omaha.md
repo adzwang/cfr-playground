@@ -203,10 +203,11 @@ bazel run //poker:river -- --game=plo6 AcKc8c7c2c 'rundown&ss' 'rundown&ts' \
     100 400 standard 40 --algorithm=dcfr --threads=4 --isomorphism --stats --summary
 ```
 
-* `--threads=N` includes the caller and defaults to one. Workers handle
-  different root actions, so the standard Omaha tree uses at most seven.
-  Each has private reach and blocker buffers. The solver combines results
-  in action order before updating the next player.
+* `--threads=N` includes the caller and defaults to one. River-only workers
+  handle different root actions, so the standard river tree uses at most
+  seven. [Turn solves](turn.md#parallel-traversal) also split large branches
+  below the root. Each worker has private reach and blocker buffers. The
+  solver combines results in action order before updating the next player.
 * Only subsets present in both ranges need blocker slots. `--stats` prints
   this count, the number of hands and representatives by seat, actual
   threads and elapsed training loop seconds to stderr.
@@ -221,8 +222,16 @@ bazel run //poker:river -- --game=plo6 AcKc8c7c2c 'rundown&ss' 'rundown&ts' \
   nonzero reach. The rest of the solver still uses dense vectors. Exactly
   zero is the only skipped weight. This changes the order of floating-point
   additions and can change later CFR updates. The default uses dense sweeps.
-* All modes use double precision. `--full-precision` prints 17 significant
-  digits so a separate program can replay the strategy.
+* Training uses double precision by default. On both streets, `--fp32`
+  (`SolveConfig::fp32`) uses floats for regret matching, reaches, blocker
+  sums, chance weighting and updates. This halves the three persistent
+  training arrays from 24 to 12 bytes per action and hand. The tree, cards
+  and indices still take space, and evaluation needs its own scratch buffers.
+* The solver normalizes the accumulated strategy in double precision for
+  export, EV and best responses in both modes. `--full-precision` prints 17
+  significant digits so a separate program can replay the strategy. Rounding
+  in training can change regret signs and later decisions. Compare
+  exploitability at your target accuracy when choosing a precision.
 
 ### Suit isomorphism across river spots
 

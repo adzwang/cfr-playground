@@ -128,7 +128,7 @@ struct Round {
     void check_turn_budget(size_t budget_mib) const {
         // Even the smallest river has two opening decisions and two responses,
         // each with at least two actions. Use the same 48 copies as prepare_ranges.
-        constexpr size_t bytes_per_pair = 2 * plo::Runouts::max_rivers * 8 * sizeof(Node);
+        constexpr size_t bytes_per_pair = 2 * plo::Runouts::max_rivers * 8 * sizeof(ExecutionNode);
         constexpr size_t mib = 1024 * 1024;
         const size_t budget = std::min(budget_mib, std::numeric_limits<size_t>::max() / mib) * mib;
         size_t remaining = budget / bytes_per_pair;

@@ -112,6 +112,8 @@ void evaluate_showdown(const Blockers& own, const Blockers& opponents, const Ran
         }
 
         for (size_t i = group.begin; i < group.end; i++) {
+            // if our opponents win with some mass by some hand, then
+            // then if own[i] blocks it, we remove that mass.
             values[i] = stake * wins.compatible(own[i]);
         }
     }

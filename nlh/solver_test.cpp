@@ -221,6 +221,33 @@ void convergence() {
     }
 }
 
+void uneven_ranges() {
+    // Five equivalent bluff catchers exercise both full SIMD batches and
+    // the scalar tail. Both opponent hands are compatible with every combo.
+    Spot spot{board, {"QcQd,QcQh,QcQs,QdQh,QdQs", "AsAh,JsJh"}, 100, 100, {100}};
+
+    for (auto algorithm : {Algorithm::CFRPlus, Algorithm::CFR, Algorithm::DCFR}) {
+        SolveConfig config;
+        config.algorithm = algorithm;
+        config.max_iterations = 1;
+
+        const auto initial = solve(spot, config);
+        config.max_iterations = 500;
+        const auto trained = solve(spot, config);
+
+        const auto& hands = initial.strategies.front().hands;
+        check(hands.size() == 5, "Expected five bluff catchers");
+
+        for (const auto& hand : hands) {
+            near(frequency(initial, "root", hand, "check"), 0.5);
+            near(frequency(trained, "root", hand, "check"),
+                 frequency(trained, "root", hands.back(), "check"));
+            near(frequency(trained, "root/check/bet-100", hand, "call"),
+                 frequency(trained, "root/check/bet-100", hands.back(), "call"));
+        }
+    }
+}
+
 void bet_sizes() {
     const std::vector<Chips> expected = {25, 33, 50, 67, 75, 100, 125, 150, 200, 300, 400};
 
@@ -350,6 +377,7 @@ int main() {
     range_classes();
     delayed_average();
     convergence();
+    uneven_ranges();
     bet_sizes();
     all_in_threshold();
     ip_raises();

@@ -24,6 +24,48 @@ and best responses and excludes table construction. Compare elapsed time
 for rows marked `reached`. A `capped` row missed the target. Equal iteration
 counts mean the variants passed at the same checkpoint.
 
+## SIMD builds
+
+The solver uses GCC 14's `<experimental/simd>` to normalise independent
+hands together. The default x86-64 build uses two doubles per batch. On
+an AVX2 host you can opt into four. Only `nlh/solver.cpp` gets the extra
+compiler flags. There is no runtime CPU dispatch in the AVX2 build.
+
+```sh
+bazel test --config=nlh-avx2 //nlh/...
+bazel run --config=nlh-avx2 //nlh/benchmark -- --convergence
+bazel run --config=nlh-avx2 //nlh:river -- 2c4d6h8sTc all all 100 400 standard 400 --algorithm=dcfr --summary
+```
+
+Compare the two binaries on the same CPU. Save the default executable
+before rebuilding, since Bazel updates the same output path.
+
+```sh
+work=$(mktemp -d)
+bazel build //nlh:river
+cp bazel-bin/nlh/river "$work/default"
+bazel build --config=nlh-avx2 //nlh:river
+cp bazel-bin/nlh/river "$work/avx2"
+python3 nlh/benchmark/compare.py "$work/default" "$work/avx2" --repeats 7
+```
+
+To inspect GCC's automatic vectorisation decisions and the instructions
+generated for explicit batches, run these from the repository root.
+
+```sh
+work=$(mktemp -d)
+g++-14 -std=c++23 -O3 -mavx2 -ffp-contract=off -fopt-info-vec-all="$work/loops.txt" \
+    -c nlh/solver.cpp -o "$work/solver.o"
+grep 'solver.cpp:.*optimized: loop vectorized' "$work/loops.txt" | sort -u
+objdump -d "$work/solver.o" | grep 'vdivpd.*ymm'
+```
+
+The regret update and reach multiplication use automatic vectorisation.
+The policy division uses a mask for hands with zero positive regret and a
+scalar loop for any remaining hands. Tiny ranges may never fill a batch.
+Blocker totals remain scalar because different hands can write the same
+card's running total.
+
 ## Sampling profile
 
 Requires Python 3, GCC 14 and GNU binutils on 64-bit little-endian Linux

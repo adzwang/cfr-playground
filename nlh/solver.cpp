@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <experimental/simd>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -283,6 +284,55 @@ struct Update {
     }
 };
 
+// Regrets and strategy sums have separate storage and never alias the
+// input rows. Making that explicit lets GCC vectorise the hand updates.
+void update_row(const Update& update, size_t hands, const double* action_util,
+                const double* node_util, const double* own_reach, const double* strategy,
+                double* __restrict__ regrets, double* __restrict__ strategy_sum) {
+    for (size_t hand = 0; hand < hands; hand++) {
+        double regret = regrets[hand];
+
+        if (update.algorithm == Algorithm::DCFR) {
+            regret *= regret > 0 ? update.positive_discount : update.negative_discount;
+        }
+
+        regret = regret + action_util[hand] - node_util[hand];
+
+        if (update.algorithm == Algorithm::CFRPlus) {
+            regret = std::max(0.0, regret);
+        }
+
+        regrets[hand] = regret;
+        strategy_sum[hand] += update.average_weight * own_reach[hand] * strategy[hand];
+    }
+}
+
+void normalise(const Values& weights, const Values& totals, double uniform, Values& probabilities) {
+    namespace simd = std::experimental;
+    using Batch = simd::native_simd<double>;
+    const size_t hands = totals.size();
+    size_t hand = 0;
+
+    for (; hand + Batch::size() <= hands; hand += Batch::size()) {
+        Batch total(totals.data() + hand, simd::element_aligned);
+        Batch weight(weights.data() + hand, simd::element_aligned);
+        const auto empty = total == 0.0;
+
+        // Select uniform / 1 for hands with no positive weights. The
+        // denominator must be valid in every lane before the division.
+        simd::where(empty, total) = 1.0;
+        simd::where(empty, weight) = uniform;
+
+        const auto prob = simd::max(weight, Batch(0.0)) / total;
+        prob.copy_to(probabilities.data() + hand, simd::element_aligned);
+    }
+
+    for (; hand < hands; hand++) {
+        const double weight = std::max(0.0, weights[hand]);
+        probabilities[hand] = totals[hand] > 0 ? weight / totals[hand] : uniform;
+    }
+}
+
 struct Node {
     enum class Kind { Decision, Showdown, Fold };
 
@@ -327,11 +377,7 @@ struct Node {
         }
 
         for (size_t action = 0; action < actions.size(); action++) {
-            for (size_t hand = 0; hand < totals.size(); hand++) {
-                const double weight = std::max(0.0, weights[action][hand]);
-
-                strategy[action][hand] = totals[hand] > 0 ? weight / totals[hand] : uniform;
-            }
+            normalise(weights[action], totals, uniform, strategy[action]);
         }
     }
 };
@@ -475,22 +521,9 @@ struct Tree {
         node.strategy_dirty = true;
 
         for (size_t action = 0; action < num_actions; action++) {
-            for (size_t hand = 0; hand < node_util.size(); hand++) {
-                double& regret = node.regret_sum[action][hand];
-
-                if (update->algorithm == Algorithm::DCFR) {
-                    regret *= regret > 0 ? update->positive_discount : update->negative_discount;
-                }
-
-                regret = regret + work.action_util[action][hand] - node_util[hand];
-
-                if (update->algorithm == Algorithm::CFRPlus) {
-                    regret = std::max(0.0, regret);
-                }
-
-                node.strategy_sum[action][hand] +=
-                    update->average_weight * own_reach[hand] * policy[action][hand];
-            }
+            update_row(*update, node_util.size(), work.action_util[action].data(), node_util.data(),
+                       own_reach.data(), policy[action].data(), node.regret_sum[action].data(),
+                       node.strategy_sum[action].data());
         }
     }
 

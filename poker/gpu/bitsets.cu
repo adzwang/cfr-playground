@@ -1,4 +1,4 @@
-// Evaluate weighted PLO6 folds and showdowns in groups of 32 opponent hands.
+// Evaluate weighted folds and showdowns with direct opponent masks or PLO6 card masks.
 
 __device__ unsigned lower_bits(int count) {
     if (count <= 0) return 0;
@@ -132,4 +132,39 @@ extern "C" __global__ void evaluate_rank_words(const BitsetJob* jobs, const Bits
                                             const unsigned* masks, const float* reaches,
                                             float* values) {
     bitset_rows<true>(jobs, hands, masks, reaches, values);
+}
+
+// Each warp owns a terminal row. Load the opposing range once and have
+// each hero lane sum just the live, compatible combinations.
+extern "C" __global__ void evaluate_direct(unsigned count, const BitsetJob* jobs,
+                                            const unsigned* masks, const float* reach,
+                                            float* values) {
+    const unsigned row = blockIdx.x * (row_block_size / mask_lanes) + threadIdx.x / mask_lanes;
+    if (row >= count) return;
+
+    const auto& job = jobs[row];
+    const int lane = threadIdx.x % mask_lanes;
+    __shared__ float weights[row_block_size];
+    const float weight = lane < job.opponents ? reach[job.reach + lane] : 0.f;
+    weights[threadIdx.x] = weight;
+    const unsigned active = __ballot_sync(0xffffffffu, weight != 0.f);
+    __syncwarp();
+    if (lane >= job.hands) return;
+
+    float total = 0, wins = 0, losses = 0;
+    if (active) {
+        const unsigned* hand = masks + job.masks + lane;
+        const unsigned win = hand[job.hands];
+        const unsigned loss = hand[2 * job.hands];
+
+        for (unsigned live = active & hand[0]; live; live &= live - 1) {
+            const int bit = __ffs(live) - 1;
+            const float w = weights[threadIdx.x - lane + bit];
+            total += w;
+            if (win & (1u << bit)) wins += w;
+            if (loss & (1u << bit)) losses += w;
+        }
+    }
+    if (job.fold_values >= 0) values[job.fold_values + lane] = job.fold_payoff * total;
+    if (job.showdown_values >= 0) values[job.showdown_values + lane] = job.payoff * (wins - losses);
 }

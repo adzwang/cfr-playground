@@ -111,11 +111,12 @@ struct SolveConfig {
     size_t omaha_memory_mib = 2048;  // Budget for the estimated dense solve size
     bool sample_rivers = false;      // Turn only, one river orbit per iteration
     std::uint32_t seed = 1;
-    bool fp32 = false;           // Omaha training only. Evaluate and export in double precision.
-    bool gpu_terminals = false;  // CUDA batches of Omaha folds and showdowns during FP32 training
-    bool gpu_traversal = false;  // Keep the exact Omaha training passes on the GPU.
-    bool gpu_screening = true;   // Screen target checks during GPU traversal without a callback.
-    bool estimate_only = false;  // Return sizing stats without allocating CFR arrays or training.
+    bool fp32 = false;             // Omaha training only. Evaluate and export in double precision.
+    bool gpu_terminals = false;    // CUDA batches of Omaha folds and showdowns during FP32 training
+    bool gpu_traversal = false;    // Keep the exact Omaha training passes on the GPU.
+    bool gpu_direct_masks = true;  // Small ungrouped Omaha ranges only.
+    bool gpu_screening = true;     // Screen target checks during GPU traversal without a callback.
+    bool estimate_only = false;    // Return sizing stats without allocating CFR arrays or training.
 };
 
 struct SolveStats {
@@ -127,11 +128,12 @@ struct SolveStats {
     size_t gpu_checks = 0;  // FP32 best-response estimates
     size_t cpu_checks = 0;  // Double-precision best-response evaluations, including the final one
     size_t gpu_batches = 0;
-    size_t gpu_scans = 0;          // Scheduled prefix rows, including any skipped when empty
-    size_t gpu_bitsets = 0;        // Terminal rows evaluated using PLO6 card masks
-    bool gpu_rank_groups = false;  // PLO6 bitsets use rank comparisons across 32 hands
-    bool gpu_plan_reused = false;  // Fresh training on an already uploaded schedule
-    size_t gpu_pairs = 0;          // Fold and showdown outputs evaluated in one pass
+    size_t gpu_scans = 0;           // Scheduled prefix rows, including any skipped when empty
+    size_t gpu_bitsets = 0;         // Terminal rows evaluated using direct or card masks
+    bool gpu_direct_masks = false;  // One compatibility word per hero hand
+    bool gpu_rank_groups = false;   // PLO6 bitsets use rank comparisons across 32 hands
+    bool gpu_plan_reused = false;   // Fresh training on an already uploaded schedule
+    size_t gpu_pairs = 0;           // Fold and showdown outputs evaluated in one pass
     size_t gpu_folds = 0;
     size_t gpu_showdowns = 0;
     double iteration_seconds = 0;  // Training loop including best-response checkpoints

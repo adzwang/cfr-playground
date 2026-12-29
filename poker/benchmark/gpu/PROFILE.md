@@ -53,9 +53,11 @@ and one full strategy download per CPU check.
   tracing. The loop includes the final best-response check. Whole-process time
   also includes startup, module loading, setup, EV and teardown. The context
   creation time is a traced driver measurement.
-* `scan_rows`, `evaluate_rows` and `bitset_rows` count jobs from observed
-  CUDA grid heights. The profiler checks scans against `gpu_scans` and
-  bitset evaluations against `gpu_bitsets`. The two evaluation counts
+* `scan_rows`, `evaluate_rows` and `bitset_rows` count terminal jobs.
+  Prefix and card-bitset launches give the count in the CUDA grid height.
+  For `evaluate_direct`, the profiler checks `gpu_bitsets` against four
+  warps per block times the grid width, allowing up to three unused warps
+  per launch. The two evaluation counts
   sum to `gpu_folds + gpu_showdowns - gpu_pairs`. Each paired evaluation
   produces two outputs.
 * `gap_pct` is the percentage of time between the first kernel start and last
@@ -64,8 +66,10 @@ and one full strategy download per CPU check.
   has streaming multiprocessors. Even perfect scheduling cannot give each
   multiprocessor one block in such a launch.
 * `resources.txt` gives the [driver's occupancy ceiling](resources.cpp)
-  for each block size and checks counter permissions. Bitsets use 256
-  threads per block. The other kernels use 128. Actual occupancy,
+  for each block size and checks counter permissions. Card bitsets use
+  256 threads per block. The other kernels use 128. The `flop6-small`
+  fixture exercises direct masks and the `*_packed` traversal kernels
+  that handle eight independent rows per block. Actual occupancy,
   SM utilisation, cache hit rates, bandwidth and warp stalls require a separate
   hardware-counter profile. The test machine returned
   `CUPTI_ERROR_INSUFFICIENT_PRIVILEGES` for counter access.

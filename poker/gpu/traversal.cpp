@@ -75,10 +75,10 @@ struct Schedule {
     Pair values{};
 
     Schedule(std::span<const Node> nodes, BoardPlans& boards, const Deals& root,
-             const Runouts* runouts)
+             const Runouts* runouts, bool direct_masks)
         : nodes(nodes), boards(boards) {
-        if (BitsetPlan::preferred(root, runouts))
-            bitsets.emplace();
+        if (auto kind = BitsetPlan::select(root, runouts, direct_masks))
+            bitsets.emplace(*kind);
         else
             boards.preload(root, runouts);
 
@@ -210,6 +210,11 @@ struct Schedule {
     }
 };
 
+struct RowKernels {
+    CUfunction wide;
+    CUfunction packed;
+};
+
 template <typename T>
 struct Table {
     std::unique_ptr<Buffer<T>> data;
@@ -224,11 +229,18 @@ struct Table {
     size_t bytes() const { return count * sizeof(T); }
 
     template <typename... Args>
-    void run_rows(CUfunction kernel, int width, Args... args) const {
+    void run_rows(RowKernels kernels, int width, Args... args) const {
+        if (!count) return;
+        if (width <= 2 * decision_lanes) {
+            gpu::launch_packed<row_block_size, decision_lanes>(kernels.packed, index(count), at(),
+                                                               args...);
+            return;
+        }
+
         // CUDA's y dimension has a maximum of 65,535 rows per launch.
         for (size_t i = 0; i < count; i += 65535) {
             const int batch = std::min<size_t>(65535, count - i);
-            launch_rows(kernel, width, batch, at(i), args...);
+            launch_rows(kernels.wide, width, batch, at(i), args...);
         }
     }
 };
@@ -245,10 +257,10 @@ struct DeviceLevel {
 struct GpuTraversal::Impl {
     SolveStats& stats;
     SolverKernels module;
-    CUfunction descend = module.kernel("descend");
-    CUfunction ascend = module.kernel("ascend");
-    CUfunction respond = module.kernel("respond");
-    CUfunction deal = module.kernel("deal");
+    RowKernels descend{module.kernel("descend"), module.kernel("descend_packed")};
+    RowKernels ascend{module.kernel("ascend"), module.kernel("ascend_packed")};
+    RowKernels respond{module.kernel("respond"), module.kernel("respond_packed")};
+    RowKernels deal{module.kernel("deal"), module.kernel("deal_packed")};
     CUfunction average = module.kernel("average");
     CUfunction mark_live_rows = module.kernel("mark_live_rows");
     CUfunction scan = module.kernel("scan");
@@ -269,9 +281,9 @@ struct GpuTraversal::Impl {
     std::vector<double> root_utilities;
 
     Impl(std::span<const Node> nodes, const Deals& deals, const Runouts* cards, size_t cells,
-         SolveStats& stats)
+         bool direct_masks, SolveStats& stats)
         : stats(stats), regrets(index(cells)), sums(cells) {
-        Schedule schedule(nodes, boards, deals, cards);
+        Schedule schedule(nodes, boards, deals, cards, direct_masks);
         levels.resize(schedule.levels.size());
         links.upload(schedule.links);
         parents.upload(schedule.parents);
@@ -400,8 +412,8 @@ struct GpuTraversal::Impl {
 };
 
 GpuTraversal::GpuTraversal(std::span<const Node> nodes, const Deals& deals, const Runouts* cards,
-                           size_t cells, SolveStats& stats)
-    : impl(std::make_unique<Impl>(nodes, deals, cards, cells, stats)) {}
+                           size_t cells, bool direct_masks, SolveStats& stats)
+    : impl(std::make_unique<Impl>(nodes, deals, cards, cells, direct_masks, stats)) {}
 
 GpuTraversal::~GpuTraversal() = default;
 

@@ -34,7 +34,8 @@ def compare(opts):
                 # Summation order differs between bitsets and prefix scans.
                 # Always require exact repeatability within each method.
                 bits = int(stats.get("gpu_bitsets", 0))
-                method = opts.compare_bitsets and bits > 0
+                direct = int(stats.get("gpu_direct_masks", 0))
+                method = (bits > 0, direct) if opts.compare_bitsets else None
                 reference = references.setdefault(method, output)
                 if output != reference:
                     raise ValueError(f"{case} {name} trial {trial} differs from baseline\n"

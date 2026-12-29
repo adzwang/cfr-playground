@@ -182,10 +182,24 @@ slots. The latter stores one shared sign and three 21-bit magnitudes.
 Larger lists or more than 65,536 reach columns use 32-bit indices.
 See [the turn benchmarks](benchmark/gpu/PROFILE.md#sharing-fold-and-call-queries).
 
-### Automatic PLO6 bitsets
+### GPU blocker methods and small ranges
 
-For PLO6 turns, `--gpu-traversal` chooses one blocker method for both
-players before training. A card bitset marks every opponent hand containing
+With `--gpu-traversal`, ungrouped PLO4, PLO5 and PLO6 ranges with at most
+32 hands per seat use direct masks on flop, turn and river starts. For each
+hero hand on each board the CPU stores three 32-bit words identifying
+compatible opponents, wins and losses. Each bit represents one opponent.
+One warp loads the current opponent reach weights and sums the weights
+selected by each mask. A fold and call can share that work. Ties count
+towards compatible weight and pay zero at showdown.
+
+Use `--stats` to see `gpu_direct_masks=1`. Use `--no-direct-masks` to
+compare against the previous blocker selection. Separately, traversal
+kernels pack eight rows of up to 32 hands into a 128-thread block.
+Each row gets 16 threads, with a second pass for hands 17 through 32.
+Wider rows keep the original launch layout.
+
+For wider PLO6 turns, the solver can use card bitsets instead.
+A card bitset marks every opponent hand containing
 that card. Combining the six bitsets for a hero hand identifies the blocked
 opponents. The GPU sums the remaining opponents' actual reach weights,
 including fractional weights, and can still evaluate a fold and call together.
@@ -195,10 +209,10 @@ This test uses the current action history and has no minimum weight cutoff.
 See the [time and memory measurements](benchmark/gpu/PROFILE.md#recomputing-action-probabilities-and-skipping-empty-groups)
 for skipping empty groups and recomputing action probabilities.
 
-The [selector](gpu/bitsets.cpp) favours bitsets when the ranges share many
-card subsets. It keeps prefix scans if both ranges have fewer than 32 hands
-or if any board groups multiple hands into one reach column. PLO4, PLO5,
-flop starts, river starts and `--gpu-terminals` also keep prefix scans.
+The [selector](gpu/bitsets.cpp) favours card bitsets when the ranges share
+many card subsets. Other wide ranges use prefix scans. If any board groups
+multiple hands into one reach column the whole solve keeps prefix scans.
+The separate `--gpu-terminals` mode also keeps prefix scans.
 
 For wide ranges with many ties, the GPU can compare a group of 32
 opponents at once. Whole groups of ties contribute zero at showdown.
@@ -206,9 +220,9 @@ Folds still use their compatible weight. The solver sets `gpu_rank_groups=1`
 when the mean river range has at least 1,024 hands and at least 60% of
 opponent groups tie with the hero hand. These cutoffs are empirical.
 
-Use `--stats` to check which method ran. A positive `gpu_bitsets` counts
-rows evaluated with bitsets and `gpu_scans` will be zero. Both methods
-enumerate every legal river. They add weights in a different FP32 order,
+The counter `gpu_bitsets` counts rows evaluated with either kind of mask.
+For these solves `gpu_scans` will be zero. All methods enumerate every
+legal river. They add weights in a different FP32 order,
 so strategies and the checkpoint that meets a target can differ. See the
 [measurements and comparison commands](benchmark/gpu/PROFILE.md#selective-plo6-bitsets).
 

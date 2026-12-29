@@ -10,7 +10,7 @@ namespace river::plo {
 class GpuTraversal {
 public:
     GpuTraversal(std::span<const betting::ExecutionNode> nodes, const Deals& deals,
-                 const Runouts* cards, size_t cells, SolveStats& stats);
+                 const Runouts* cards, size_t cells, bool direct_masks, SolveStats& stats);
     ~GpuTraversal();
 
     void reset();

@@ -1,8 +1,7 @@
 // Propagate reaches down the betting tree and update values, regrets and averages on return.
 
 __device__ float input_reach(ReachRow row, int hand, const float* reach, const unsigned* parents) {
-    if (row.parent_map >= 0)
-        hand = parents[row.parent_map + hand];
+    if (row.parent_map >= 0) hand = parents[row.parent_map + hand];
     return reach[row.first + hand];
 }
 
@@ -18,12 +17,30 @@ __device__ float action_probability(float weight, float total, int actions) {
     return total > 0 ? fmaxf(0.f, weight) / total : 1.f / actions;
 }
 
+// Wide rows split one decision across blocks. Narrow rows pack eight
+// independent decisions into a block, with a second pass for hands 17-32.
+struct RowThreads {
+    unsigned row;
+    int first;
+    int stride;
+};
+
+__device__ RowThreads wide_row() {
+    return {blockIdx.y, int(blockIdx.x * blockDim.x + threadIdx.x), int(blockDim.x * gridDim.x)};
+}
+
+__device__ RowThreads packed_row() {
+    const unsigned row =
+        blockIdx.x * (row_block_size / decision_lanes) + threadIdx.x / decision_lanes;
+    return {row, int(threadIdx.x % decision_lanes), decision_lanes};
+}
+
 // Normalize positive regrets for training or cumulative strategy weights for screening.
-extern "C" __global__ void descend(const Decision* decisions, const float* weights,
-                                    float* reach, const unsigned* parents) {
-    const Decision& node = decisions[blockIdx.y];
+__device__ void descend_row(RowThreads threads, const Decision* decisions, const float* weights,
+                            float* reach, const unsigned* parents) {
+    const Decision& node = decisions[threads.row];
     const int width = node.hands[node.actor];
-    for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < width; h += blockDim.x * gridDim.x) {
+    for (int h = threads.first; h < width; h += threads.stride) {
         const float input = input_reach(node.reach, h, reach, parents);
         const float total = positive_total(node, weights, h);
 
@@ -35,12 +52,25 @@ extern "C" __global__ void descend(const Decision* decisions, const float* weigh
     }
 }
 
+extern "C" __global__ void descend(const Decision* decisions, const float* weights, float* reach,
+                                   const unsigned* parents) {
+    descend_row(wide_row(), decisions, weights, reach, parents);
+}
+
+extern "C" __global__ void descend_packed(unsigned count, const Decision* decisions,
+                                          const float* weights, float* reach,
+                                          const unsigned* parents) {
+    const auto threads = packed_row();
+    if (threads.row < count) descend_row(threads, decisions, weights, reach, parents);
+}
+
 // Hero chooses the best action for each hand. Opponent frequencies are
 // already included in the reach at each leaf, so those children simply add.
-extern "C" __global__ void respond(const Decision* decisions, int hero, float* values) {
-    const Decision& node = decisions[blockIdx.y];
+__device__ void respond_row(RowThreads threads, const Decision* decisions, int hero,
+                            float* values) {
+    const Decision& node = decisions[threads.row];
     const int width = node.hands[hero];
-    for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < width; h += blockDim.x * gridDim.x) {
+    for (int h = threads.first; h < width; h += threads.stride) {
         const float* children = values + node.children[hero] + h;
         float value = children[0];
         for (int a = 1; a < node.actions; a++) {
@@ -51,13 +81,23 @@ extern "C" __global__ void respond(const Decision* decisions, int hero, float* v
     }
 }
 
-extern "C" __global__ void ascend(const Decision* decisions, int hero, const float* reach,
-                                   float* values, float* regrets, float* sums,
-                                   float positive, float negative, float weight, int clamp,
-                                   const unsigned* parents) {
-    const Decision& node = decisions[blockIdx.y];
+extern "C" __global__ void respond(const Decision* decisions, int hero, float* values) {
+    respond_row(wide_row(), decisions, hero, values);
+}
+
+extern "C" __global__ void respond_packed(unsigned count, const Decision* decisions, int hero,
+                                          float* values) {
+    const auto threads = packed_row();
+    if (threads.row < count) respond_row(threads, decisions, hero, values);
+}
+
+__device__ void ascend_row(RowThreads threads, const Decision* decisions, int hero,
+                           const float* reach, float* values, float* regrets, float* sums,
+                           float positive, float negative, float weight, int clamp,
+                           const unsigned* parents) {
+    const Decision& node = decisions[threads.row];
     const int width = node.hands[hero];
-    for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < width; h += blockDim.x * gridDim.x) {
+    for (int h = threads.first; h < width; h += threads.stride) {
         // This thread owns every action for this hand. Its regrets still
         // match the descent, so we can reconstruct the same probabilities.
         const float total = node.actor == hero ? positive_total(node, regrets, h) : 0;
@@ -66,7 +106,8 @@ extern "C" __global__ void ascend(const Decision* decisions, int hero, const flo
             const int i = a * width + h;
             const float child = values[node.children[hero] + i];
             if (node.actor == hero) {
-                const float prob = action_probability(regrets[node.policy + i], total, node.actions);
+                const float prob =
+                    action_probability(regrets[node.policy + i], total, node.actions);
                 value += prob * child;
             } else {
                 value += child;
@@ -88,14 +129,43 @@ extern "C" __global__ void ascend(const Decision* decisions, int hero, const flo
     }
 }
 
-extern "C" __global__ void deal(const DealRow* deals, float* reach, const unsigned* parents) {
-    const DealRow row = deals[blockIdx.y];
-    for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < row.hands; h += blockDim.x * gridDim.x)
+extern "C" __global__ void ascend(const Decision* decisions, int hero, const float* reach,
+                                  float* values, float* regrets, float* sums, float positive,
+                                  float negative, float weight, int clamp,
+                                  const unsigned* parents) {
+    ascend_row(wide_row(), decisions, hero, reach, values, regrets, sums, positive, negative,
+               weight, clamp, parents);
+}
+
+extern "C" __global__ void ascend_packed(unsigned count, const Decision* decisions, int hero,
+                                         const float* reach, float* values, float* regrets,
+                                         float* sums, float positive, float negative, float weight,
+                                         int clamp, const unsigned* parents) {
+    const auto threads = packed_row();
+    if (threads.row < count)
+        ascend_row(threads, decisions, hero, reach, values, regrets, sums, positive, negative,
+                   weight, clamp, parents);
+}
+
+__device__ void deal_row(RowThreads threads, const DealRow* deals, float* reach,
+                         const unsigned* parents) {
+    const DealRow row = deals[threads.row];
+    for (int h = threads.first; h < row.hands; h += threads.stride)
         reach[row.destination + h] = input_reach(row.source, h, reach, parents);
 }
 
+extern "C" __global__ void deal(const DealRow* deals, float* reach, const unsigned* parents) {
+    deal_row(wide_row(), deals, reach, parents);
+}
+
+extern "C" __global__ void deal_packed(unsigned count, const DealRow* deals, float* reach,
+                                       const unsigned* parents) {
+    const auto threads = packed_row();
+    if (threads.row < count) deal_row(threads, deals, reach, parents);
+}
+
 extern "C" __global__ void average(const ChanceRow* rows, int count, const ChanceLink* links,
-                                    float* values) {
+                                   float* values) {
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= count) return;
     const ChanceRow row = rows[id];

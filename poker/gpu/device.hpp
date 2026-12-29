@@ -68,4 +68,17 @@ void launch(CUfunction kernel, int items, Args... args) {
                          nullptr));
 }
 
+// A one-dimensional grid can address a large number of independent rows.
+// Round up in rows so the total number of threads need not fit in an int.
+template <unsigned Block, unsigned Lanes, typename... Args>
+void launch_packed(CUfunction kernel, unsigned count, Args... args) {
+    static_assert(Block % Lanes == 0);
+    if (!count) return;
+
+    constexpr unsigned rows = Block / Lanes;
+    const unsigned blocks = 1 + (count - 1) / rows;
+    void* params[] = {&count, &args...};
+    check(cuLaunchKernel(kernel, blocks, 1, 1, Block, 1, 1, 0, nullptr, params, nullptr));
+}
+
 }  // namespace gpu

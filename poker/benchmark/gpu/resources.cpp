@@ -46,7 +46,8 @@ int main(int argc, char** argv) try {
 
     for (const char* name :
          {"descend", "deal", "mark_live_rows", "scan", "evaluate", "evaluate_bitsets",
-          "evaluate_rank_words", "average", "ascend", "respond"}) {
+          "evaluate_rank_words", "evaluate_direct", "average", "ascend", "respond",
+          "descend_packed", "deal_packed", "ascend_packed", "respond_packed"}) {
         const int block = std::string_view(name) == "evaluate_bitsets" ||
                                   std::string_view(name) == "evaluate_rank_words"
                               ? 256

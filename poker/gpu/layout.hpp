@@ -81,6 +81,11 @@ struct Job {
     int live;       // Recomputed for each pass of the full traversal
 };
 
+// Narrow decisions get half a warp. Direct terminal masks use one full warp.
+constexpr int decision_lanes = 16;
+constexpr int mask_lanes = 32;
+constexpr int row_block_size = 128;
+
 // In PLO6 each set bit represents one physical opponent hand. These
 // boundaries split the sorted opponent range into wins, ties and losses.
 struct BitsetHand {
@@ -93,8 +98,8 @@ struct BitsetJob {
     int hands;
     int opponents;
     int words;       // 32 opponents per word, rounded up
-    int masks;       // First word of the 52 card masks
-    int first_hand;  // First BitsetHand on this board
+    int masks;       // Offset of the card masks or the three direct mask arrays
+    int first_hand;  // First BitsetHand on this board, unused for direct masks
     int reach;
     int showdown_values;  // -1 when only a fold is requested
     int fold_values;      // -1 when only a showdown is requested

@@ -1179,7 +1179,8 @@ void train_as(const Spot& spot, TrainingRuns runs, const Node& root, const Trave
     if constexpr (std::is_same_v<Real, float>) {
         if (config.gpu_traversal)
             resident = std::make_unique<plo::GpuTraversal>(execution.nodes, deals, runouts.get(),
-                                                           execution.cells, result.stats);
+                                                           execution.cells, config.gpu_direct_masks,
+                                                           result.stats);
     }
     if (config.gpu_terminals) tree.gpu = std::make_unique<plo::TerminalBatch>(result.stats);
 #endif
@@ -1476,6 +1477,7 @@ std::vector<Result> solve_gpu_sweep(const Spot& spot, std::span<const SolveConfi
     for (const auto& run : configs) {
         if (!run.gpu_traversal || run.estimate_only || run.threads != first.threads ||
             run.omaha_memory_mib != first.omaha_memory_mib ||
+            run.gpu_direct_masks != first.gpu_direct_masks ||
             run.suit_isomorphism != first.suit_isomorphism ||
             run.collect_strategies != first.collect_strategies)
             throw std::invalid_argument(

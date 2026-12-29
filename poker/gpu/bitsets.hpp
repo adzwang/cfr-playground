@@ -1,4 +1,4 @@
-// Plan and execute PLO6 turn terminals using card masks shared across betting histories.
+// Share direct hand masks or PLO6 card masks across all betting histories on a board.
 
 #pragma once
 
@@ -7,6 +7,7 @@
 #include "kernels.hpp"
 #include "layout.hpp"
 
+#include <optional>
 #include <unordered_map>
 
 namespace river::plo {
@@ -14,7 +15,11 @@ namespace river::plo {
 // One plan covers both player passes. Only the terminal jobs depend
 // on the betting history. The construction data dies after upload.
 struct BitsetPlan {
-    static bool preferred(const Deals& root, const Runouts* cards);
+    enum class Kind { Direct, Cards };
+    static std::optional<Kind> select(const Deals& root, const Runouts* cards, bool direct_masks);
+
+    explicit BitsetPlan(Kind kind) : kind(kind) {}
+    const Kind kind;
 
     struct Pass {
         std::vector<BitsetJob> jobs;
@@ -37,10 +42,11 @@ private:
 };
 
 class BitsetTerminals {
+    bool direct;
     bool grouped_ranks;
     CUfunction evaluate;
     gpu::Buffer<unsigned> masks;
-    gpu::Buffer<BitsetHand> hands;
+    std::optional<gpu::Buffer<BitsetHand>> hands;
 
     struct Pass {
         gpu::Buffer<BitsetJob> jobs;

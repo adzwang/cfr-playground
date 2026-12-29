@@ -62,7 +62,10 @@ def trace_summary(path, stats, sms):
         if kind == "kernel":
             if name not in KERNELS:
                 raise ValueError(f"Unclassified CUDA kernel {name}")
-            if name == "evaluate_rank_words":
+            if name == "evaluate_direct":
+                # Four warps per block, with at most three unused rows at the end.
+                extra["direct_capacity"] += int(row["grid_x"]) * 4
+            elif name == "evaluate_rank_words":
                 extra["evaluate_bitsets_rows"] += int(row["grid_y"])
             elif name in ("scan", "evaluate", "evaluate_bitsets"):
                 extra[name + "_rows"] += int(row["grid_y"])
@@ -90,11 +93,18 @@ def trace_summary(path, stats, sms):
 
     if not kernels or launches != kernels or len(kernels) != len(starts):
         raise ValueError("Missing or unmatched CUPTI kernel records")
-    batches = calls["scan"] + calls["evaluate_bitsets"] + calls["evaluate_rank_words"]
+    batches = (calls["scan"] + calls["evaluate_bitsets"] + calls["evaluate_rank_words"]
+               + calls["evaluate_direct"])
     if batches != int(stats["gpu_batches"]) or calls["scan"] != calls["evaluate"]:
         raise ValueError("Incorrect number of terminal batches")
     leaves = int(stats["gpu_folds"]) + int(stats["gpu_showdowns"])
     pairs = int(stats.get("gpu_pairs", 0))
+    if calls["evaluate_direct"]:
+        direct = int(stats["gpu_bitsets"])
+        unused = extra["direct_capacity"] - direct
+        if not int(stats["gpu_direct_masks"]) or not 0 <= unused <= 3 * calls["evaluate_direct"]:
+            raise ValueError("Direct mask rows disagree with the packed launch dimensions")
+        extra["evaluate_bitsets_rows"] += direct
     bits = extra["evaluate_bitsets_rows"]
     if bits != int(stats.get("gpu_bitsets", 0)):
         raise ValueError("Bitset row count disagrees with the solver")
@@ -199,7 +209,8 @@ def profile(args, tmp, env):
 
 
 KERNELS = ["mark_live_rows", "scan", "evaluate", "evaluate_bitsets", "evaluate_rank_words",
-           "descend", "ascend", "deal", "average", "respond"]
+           "evaluate_direct", "descend", "ascend", "deal", "average", "respond",
+           "descend_packed", "ascend_packed", "deal_packed", "respond_packed"]
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Trace full CUDA traversal after building with --config=cuda")

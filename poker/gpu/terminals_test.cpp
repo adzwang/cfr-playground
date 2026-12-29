@@ -213,12 +213,8 @@ TEST(Gpu, TraversalSharesOnlyTheRespondersFoldAndCallScan) {
     EXPECT_EQ(result.stats.gpu_batches, 6u);
 }
 
-void check_bitset_deals(const Spot& spot, bool grouped) {
-    const plo::Deals board(spot);
-    ASSERT_GT(board.hands[0].size(), 512u);
-    ASSERT_NE(board.hands[1].size() % 4, 0u);
-
-    plo::BitsetPlan plan;
+void check_mask_values(const plo::Deals& board, plo::BitsetPlan::Kind kind, bool grouped) {
+    plo::BitsetPlan plan(kind);
     for (int hero : {0, 1}) {
         const int n = board.hands[hero].size();
         plan.append(board, hero, 0, 0, false, -50);
@@ -242,6 +238,7 @@ void check_bitset_deals(const Spot& spot, bool grouped) {
             const auto result = values.download();
             EXPECT_EQ(stats.gpu_pairs, 1u);
             EXPECT_EQ(stats.gpu_bitsets, 3u);
+            EXPECT_EQ(stats.gpu_direct_masks, kind == plo::BitsetPlan::Kind::Direct);
             EXPECT_EQ(stats.gpu_scans, 0u);
 
             size_t ties = 0;
@@ -275,6 +272,8 @@ void check_bitset_deals(const Spot& spot, bool grouped) {
         weights[other.size() - 1] = 0x1p-32f;
         check(weights);
 
+        if (kind == plo::BitsetPlan::Kind::Direct) continue;
+
         // Straddle word, warp and tile boundaries with empty words in between.
         weights[other.size() - 1] = 0.25f;
         for (int j : {31, 32, 127, 128, 511, 512})
@@ -285,6 +284,73 @@ void check_bitset_deals(const Spot& spot, bool grouped) {
         std::fill_n(weights.begin(), 512, 1.f);
         std::fill(weights.begin() + 512, weights.end(), 0.f);
         check(weights);
+    }
+}
+
+void check_bitset_deals(const Spot& spot, bool grouped) {
+    const plo::Deals board(spot);
+    ASSERT_GT(board.hands[0].size(), 512u);
+    ASSERT_NE(board.hands[1].size() % 4, 0u);
+    check_mask_values(board, plo::BitsetPlan::Kind::Cards, grouped);
+}
+
+TEST(Gpu, DirectMasksMatchPhysicalDealsAndUseTheLastBit) {
+    const Spot spot{"2c2d6h8sTc", {}, 100, 100, {100}, {}, Game::PLO4};
+    plo::Range hands;
+    // Mix straights and high cards with both ties and blockers.
+    for (auto ranks : {"AKQJ", "AK97"}) {
+        const auto all = plo::parse_range(spot.game, spot.board, ranks);
+        ASSERT_EQ(all.size(), 256u);
+        for (int i = 0; i < 16; ++i)
+            hands.push_back(all[i * 17]);
+    }
+    std::ranges::sort(hands, {}, &plo::Hand::rank);
+
+    const plo::Deals board(spot, {}, {hands, hands});
+    ASSERT_EQ(board.initial[0].size(), 32u);
+    ASSERT_EQ(board.initial[1].size(), 32u);
+    ASSERT_EQ(plo::BitsetPlan::select(board, nullptr, true), plo::BitsetPlan::Kind::Direct);
+    check_mask_values(board, plo::BitsetPlan::Kind::Direct, false);
+
+    auto wider = hands;
+    wider.push_back(plo::parse_range(spot.game, spot.board, "AsKhQd9s").front());
+    std::ranges::sort(wider, {}, &plo::Hand::rank);
+    const plo::Deals wide(spot, {}, {hands, wider});
+    ASSERT_EQ(wide.initial[1].size(), 33u);
+    EXPECT_FALSE(plo::BitsetPlan::select(wide, nullptr, true));
+}
+
+TEST(Gpu, SmallOmahaRangesUseDirectMasksUnlessGrouped) {
+    for (const auto& spot :
+         {Spot{"AcKc8c7c2c", {"AsKsQhJh,AhKhQsJs", "QdJdTd9d"}, 100, 100, {100}, {}, Game::PLO4},
+          Spot{
+              "AcKd8c7h", {"AsKhQdJdTs,QsQh4d5s9h", "AhKsTc9c6c"}, 100, 100, {100}, {}, Game::PLO5},
+          Spot{"Qc7s8c",
+               {"AsKsAd5d4cKc,AcKdJhTs4s3s", "QdJsTc9h8s6d,QhJcTs9c8h6h"},
+               100,
+               100,
+               {100},
+               {},
+               Game::PLO6}}) {
+        SCOPED_TRACE(spot.board);
+        SolveConfig config{.max_iterations = 1, .fp32 = true};
+        const auto cpu = solve(spot, config);
+        config.gpu_traversal = true;
+        const auto gpu = solve(spot, config);
+        ASSERT_TRUE(gpu.stats.gpu_direct_masks);
+        EXPECT_EQ(gpu.stats.gpu_scans, 0u);
+        EXPECT_EQ(gpu.stats.gpu_bitsets + gpu.stats.gpu_pairs,
+                  gpu.stats.gpu_folds + gpu.stats.gpu_showdowns);
+        EXPECT_NEAR(cpu.oop_ev, gpu.oop_ev, 1e-5);
+        EXPECT_NEAR(cpu.exploitability, gpu.exploitability, 1e-5);
+
+        if (spot.game == Game::PLO4) {
+            config.suit_isomorphism = true;
+            const auto grouped = solve(spot, config);
+            ASSERT_LT(grouped.stats.policy_rows[0], grouped.stats.hands[0]);
+            EXPECT_FALSE(grouped.stats.gpu_direct_masks);
+            EXPECT_GT(grouped.stats.gpu_scans, 0u);
+        }
     }
 }
 
@@ -466,6 +532,8 @@ TEST(Gpu, TraversalMatchesExportedPoliciesAndCheckpoints) {
         config.gpu_terminals = false;
         config.gpu_traversal = true;
         config.threads = 4;
+        // Compare the same prefix arithmetic on both paths, including packed decision rows.
+        config.gpu_direct_masks = false;
         const auto device = solve(spot, config);
         EXPECT_EQ(device.stats.gpu_bitsets, 0u);
         EXPECT_EQ(gaps, expected);
@@ -617,6 +685,9 @@ TEST(Gpu, SweepResetsBitsetTrainingAndRejectsLayoutChangesBeforeTraining) {
     EXPECT_TRUE(solve_gpu_sweep(spot, {}).empty());
 
     runs[0].on_progress = [](const Progress&) { ADD_FAILURE() << "Started an invalid sweep"; };
+    runs[1].gpu_direct_masks = false;
+    EXPECT_THROW(solve_gpu_sweep(spot, runs), std::invalid_argument);
+    runs[1] = config;
     runs[1].threads++;
     EXPECT_THROW(solve_gpu_sweep(spot, runs), std::invalid_argument);
     runs[1] = config;

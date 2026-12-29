@@ -122,6 +122,7 @@ void print_result(const river::Spot& spot, const river::SolveConfig& config,
         if (config.gpu_traversal)
             std::cerr << " gpu_bytes=" << info.gpu_bytes << " gpu_checks=" << info.gpu_checks
                       << " gpu_plan_reused=" << info.gpu_plan_reused
+                      << " gpu_direct_masks=" << info.gpu_direct_masks
                       << " gpu_rank_groups=" << info.gpu_rank_groups;
         if (config.gpu_terminals || config.gpu_traversal) {
             std::cerr << " gpu_batches=" << info.gpu_batches << " gpu_folds=" << info.gpu_folds
@@ -223,6 +224,7 @@ int main(int argc, char** argv) try {
                    "--interval=N (default 10 with GPU screening, 100 otherwise)\n"
                    "--gpu-terminals (CUDA build, Omaha FP32, one CPU worker)\n"
                    "--gpu-traversal (CUDA build, exact Omaha FP32, CPU threads for evaluation)\n"
+                   "--no-direct-masks (retain the previous blocker method for small ranges)\n"
                    "--no-gpu-screening (check every checkpoint on CPU, as with --progress)\n"
                    "--algorithm=dcfr|cfr+|cfr (default dcfr) --delay=0\n"
                    "--gamma=6 (DCFR averaging exponent, use 2 for quadratic weights)\n"
@@ -245,6 +247,8 @@ int main(int argc, char** argv) try {
         } else if (arg == "--gpu-traversal") {
             config.gpu_traversal = true;
             config.fp32 = true;
+        } else if (arg == "--no-direct-masks") {
+            config.gpu_direct_masks = false;
         } else if (arg == "--no-gpu-screening") {
             config.gpu_screening = false;
         } else if (arg == "--gpu-terminals") {

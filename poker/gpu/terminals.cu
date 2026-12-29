@@ -48,7 +48,9 @@ extern "C" __global__ void evaluate(const Job* jobs, const float* sums, float* v
 
     for (int i = id; i < job.hands; i += gridDim.x * blockDim.x) {
         float value = 0;
-        for (int k = job.offsets[i]; k < job.offsets[i + 1]; ++k) {
+        const QueryRow row = job.rows[i];
+        for (int j = 0; j < row.count; ++j) {
+            const int k = row.first + j * row.stride;
             const Query q = job.queries[k];
             const float total = mass(prefix, q.total);
             if (job.showdown) {

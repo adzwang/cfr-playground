@@ -29,7 +29,7 @@ class BoardPlans {
     // buffers for the lifetime of the solve.
     std::deque<gpu::Buffer<Segment>> segments;
     std::deque<gpu::Buffer<int>> columns;
-    std::deque<gpu::Buffer<int>> offsets;
+    std::deque<gpu::Buffer<QueryRow>> rows;
     std::deque<gpu::Buffer<Query>> queries;
     size_t allocated = 0;
     void upload(std::span<const Deals* const> boards, int hero);

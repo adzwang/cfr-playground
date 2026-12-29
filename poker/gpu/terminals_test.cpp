@@ -3,6 +3,7 @@
 #include "terminals.hpp"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
 #include <numeric>
 
@@ -65,6 +66,52 @@ TEST(Gpu, BlockerQueriesMatchDoubleSweeps) {
     EXPECT_EQ(stats.gpu_batches, 2u);
     EXPECT_EQ(stats.gpu_showdowns, 24u);
     EXPECT_EQ(stats.gpu_folds, 24u);
+}
+
+TEST(Gpu, UnequalQueryCountsAcrossWarpBoundaries) {
+    // One opponent hand is also in hero's range. That hero row uses
+    // all 64 subset lookups. Neighbours can have far fewer shared cards.
+    const Spot spot{"2c2d6h8sTc", {"AKQJ97&ts", "AsKsQsJs9s5s,4c4d4h3c3d3h"}, 100, 400, {100}, {},
+                    Game::PLO6};
+    const auto opponent = plo::parse_range(spot.game, spot.board, spot.ranges[1]);
+    const auto hands = plo::parse_range(spot.game, spot.board, spot.ranges[0]);
+    ASSERT_GE(hands.size(), 64u);
+    const auto shared = plo::parse_range(spot.game, spot.board, "AsKsQsJs9s5s").front();
+    std::vector<plo::Deals> boards;
+    for (size_t count : {31, 32, 33, 65}) {
+        plo::Range hero(hands.begin(), hands.begin() + count - 1);
+        hero.push_back(shared);
+        std::ranges::sort(hero, {}, &plo::Hand::rank);
+        boards.emplace_back(spot, SolveConfig{}, std::array{hero, opponent});
+        ASSERT_EQ(boards.back().initial[0].size(), count);
+    }
+
+    SolveStats stats;
+    plo::TerminalBatch batch(stats);
+    const std::array reach{0.25f, 0.5f};
+    std::vector<plo::Terminal> cases;
+    for (const auto& board : boards) {
+        cases.push_back({&board, reach, -50, false});
+        cases.push_back({&board, reach, 150, true});
+    }
+
+    batch.begin(Player::OOP, leaves(cases));
+    for (const auto& leaf : cases) {
+        const auto& hero = leaf.board->hands[0];
+        std::vector<float> actual(hero.size());
+        batch.consume(leaf, actual);
+        for (size_t i = 0; i < hero.size(); i++) {
+            float expected = 0;
+            for (size_t j = 0; j < opponent.size(); j++) {
+                if (hero[i].mask() & opponent[j].mask()) continue;
+                const int result =
+                    (hero[i].rank > opponent[j].rank) - (hero[i].rank < opponent[j].rank);
+                expected += reach[j] * leaf.payoff * (leaf.showdown ? result : 1);
+            }
+            EXPECT_EQ(actual[i], expected) << hero.size() << " hands, index " << i;
+        }
+    }
+    batch.end();
 }
 
 TEST(Gpu, FlopTurnAndSampledTurnUseTheSameRunoutsAsCpu) {

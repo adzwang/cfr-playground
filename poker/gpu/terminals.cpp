@@ -14,11 +14,40 @@ namespace river::plo {
 // in increasing rank order. One extra list contains the entire opponent range.
 // The columns used to read reach can repeat when suit grouping is enabled.
 struct TerminalPlan {
+    static constexpr size_t query_width = 32;
+
     std::vector<Segment> segments;
     std::vector<int> columns;
-    std::vector<int> offsets{0};
+    std::vector<QueryRow> rows;
     std::vector<Query> queries;
     int short_lists = 0;
+
+    // Transpose one warp at a time. Each hand still visits its subsets in
+    // the same order, including when the final warp has fewer than 32 hands.
+    void append_warp(std::span<QueryRow> warp, std::span<const Query> source) {
+        const int base = queries.size();
+        const size_t slots = warp.size() * std::ranges::max(warp, {}, &QueryRow::count).count;
+
+        // A single high-overlap hand can need 64 lookups beside hands with
+        // just one. Keep compact rows when padding would exceed useful data.
+        if (slots > 2 * source.size()) {
+            queries.insert(queries.end(), source.begin(), source.end());
+            for (auto& row : warp) {
+                row.first += base;
+                row.stride = 1;
+            }
+            return;
+        }
+
+        queries.resize(base + slots);
+        for (size_t lane = 0; lane < warp.size(); lane++) {
+            auto& row = warp[lane];
+            for (int j = 0; j < row.count; j++)
+                queries[base + lane + j * warp.size()] = source[row.first + j];
+            row.first = base + lane;
+            row.stride = warp.size();
+        }
+    }
 
     TerminalPlan(const Deals& board, int hero) {
         const int opponent = 1 - hero;
@@ -52,9 +81,11 @@ struct TerminalPlan {
             ranks[j] = other.rows[i].rank;
         });
 
-        // One signed lookup per subset. The rank boundaries and subset
-        // membership stay fixed for every action history on this board.
-        for (size_t i = 0; i < board.initial[hero].size(); i++) {
+        // Rank boundaries and subset membership stay fixed across all actions.
+        std::vector<Query> pending;
+        rows.resize(board.initial[hero].size());
+        for (size_t i = 0; i < rows.size(); i++) {
+            rows[i].first = pending.size();
             const auto& row = board.own_row(hero, i);
             auto append = [&](size_t id, int sign) {
                 const auto [begin, end] = lists[id];
@@ -64,14 +95,19 @@ struct TerminalPlan {
                 auto index = [&](auto it) -> int {
                     return it == first ? 0 : sign * (it - ranks.begin());
                 };
-                queries.push_back({index(lo), index(hi), sign * end});
+                pending.push_back({index(lo), index(hi), sign * end});
             };
 
             append(all, 1);
             for (auto j = row.begin; j < row.end; j++)
                 append((*board.blockers[hero].ids)[j], j < row.even ? -1 : 1);
 
-            offsets.push_back(queries.size());
+            rows[i].count = pending.size() - rows[i].first;
+            const size_t width = i % query_width + 1;
+            if (width == query_width || i + 1 == rows.size()) {
+                append_warp(std::span(rows).subspan(i + 1 - width, width), pending);
+                pending.clear();
+            }
         }
 
         for (const auto& list : lists) {
@@ -101,14 +137,15 @@ CUdeviceptr append(std::vector<T>& rows, const std::vector<T>& data) {
 
 struct Location {
     DevicePlan* plan;
-    CUdeviceptr segments, columns, offsets, queries;
+    CUdeviceptr segments, columns, rows, queries;
 };
 
 }  // namespace
 
 void BoardPlans::upload(std::span<const Deals* const> boards, int hero) {
     std::vector<Segment> lists;
-    std::vector<int> hands, starts;
+    std::vector<int> hands;
+    std::vector<QueryRow> ranges;
     std::vector<Query> lookups;
     std::vector<Location> pending;
 
@@ -116,7 +153,7 @@ void BoardPlans::upload(std::span<const Deals* const> boards, int hero) {
         if (pending.empty()) return;
         const auto& a = segments.emplace_back(lists);
         const auto& b = columns.emplace_back(hands);
-        const auto& c = offsets.emplace_back(starts);
+        const auto& c = rows.emplace_back(ranges);
         const auto& d = queries.emplace_back(lookups);
         allocated += a.bytes + b.bytes + c.bytes + d.bytes;
 
@@ -124,14 +161,14 @@ void BoardPlans::upload(std::span<const Deals* const> boards, int hero) {
             auto& job = entry.plan->job;
             job.segments = reinterpret_cast<const Segment*>(a.address + entry.segments);
             job.columns = reinterpret_cast<const int*>(b.address + entry.columns);
-            job.offsets = reinterpret_cast<const int*>(c.address + entry.offsets);
+            job.rows = reinterpret_cast<const QueryRow*>(c.address + entry.rows);
             job.queries = reinterpret_cast<const Query*>(d.address + entry.queries);
         }
 
         pending.clear();
         lists.clear();
         hands.clear();
-        starts.clear();
+        ranges.clear();
         lookups.clear();
     };
 
@@ -143,14 +180,14 @@ void BoardPlans::upload(std::span<const Deals* const> boards, int hero) {
         auto& device = entry->second;
         device.job.short_lists = plan.short_lists;
         device.job.lists = int(plan.segments.size());
-        device.job.hands = int(plan.offsets.size() - 1);
+        device.job.hands = int(plan.rows.size());
         device.prefix_count = plan.columns.size();
         pending.push_back({&device, append(lists, plan.segments), append(hands, plan.columns),
-                           append(starts, plan.offsets), append(lookups, plan.queries)});
+                           append(ranges, plan.rows), append(lookups, plan.queries)});
 
         // Limit staging memory even when one board has a very wide range.
         const size_t bytes = lists.size() * sizeof(Segment) + lookups.size() * sizeof(Query) +
-                             (hands.size() + starts.size()) * sizeof(int);
+                             hands.size() * sizeof(int) + ranges.size() * sizeof(QueryRow);
         if (bytes >= 16 * 1024 * 1024) flush();
     }
     flush();

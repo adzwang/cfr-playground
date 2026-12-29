@@ -18,10 +18,18 @@ struct Query {
     int total;
 };
 
+// A warp reads the same lookup for adjacent hero hands. The final warp
+// uses only its active lanes. One hand has at most 64 lookups in PLO6.
+struct QueryRow {
+    int first;
+    unsigned short count;
+    unsigned short stride;
+};
+
 struct Job {
     const Segment* segments;
     const int* columns;
-    const int* offsets;
+    const QueryRow* rows;
     const Query* queries;
     int short_lists;
     int lists;

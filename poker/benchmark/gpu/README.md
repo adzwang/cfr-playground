@@ -1,5 +1,8 @@
 # CUDA turn experiment
 
+For the main solver, see [how to profile CUDA traversal](PROFILE.md) or run
+[the CPU and GPU comparison](traversal.py). The fixed turn experiment follows.
+
 This benchmark trains alternating DCFR on small PLO4, PLO5 and PLO6
 fixtures. It uses the solver's betting rules, hand rankings and legal
 river cards. It has a fixed menu, a 100-chip pot and 400 effective.

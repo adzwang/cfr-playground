@@ -44,6 +44,7 @@ cc_library(
             "gpu/traversal.cpp",
             "gpu/traversal.hpp",
             "gpu/layout.hpp",
+            "gpu/scan_layout.hpp",
             "gpu/terminals.cpp",
             "gpu/terminals.hpp",
             ":terminal_source",
@@ -172,6 +173,18 @@ cc_test(
         ":solver",
         "@googletest//:gtest_main",
     ],
+)
+
+cc_test(
+    name = "scan_layout_test",
+    size = "small",
+    srcs = [
+        "gpu/layout.hpp",
+        "gpu/scan_layout.hpp",
+        "gpu/scan_layout_test.cpp",
+    ],
+    copts = COPTS,
+    deps = ["@googletest//:gtest_main"],
 )
 
 cc_test(

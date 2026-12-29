@@ -190,3 +190,77 @@ python3 -B poker/benchmark/gpu/compare_traversal.py /tmp/river-before \
 The shorter streaming check matched the original summaries on all five
 fixtures. Median loop times changed by +3.0%, −7.2%, −7.4%, −8.5% and
 −10.6%, respectively. Two pairs per fixture give a preliminary estimate.
+
+## Grouping and interleaving short blocker lists
+
+The [layout builder](../../gpu/scan_layout.hpp) counts nonempty opponent
+lists of each length from 1 to 12. It places lists of the same length
+together. Within a group of up to 32 lists, it stores all first columns
+together, followed by all second columns and so on. The GPU writes prefix
+sums in the same order. A partial group uses its actual width as the stride.
+Longer lists remain contiguous, with one warp scanning each list.
+
+The CPU still searches a contiguous sorted rank array. Each rank boundary
+maps directly to the new physical prefix position, so the GPU needs no
+extra index table. Both training modes use this layout. The sum order
+within each list and within each hero hand is unchanged.
+
+The baseline was `bcec060`, including scan reuse and interleaved hero
+queries. After saving the old executable as described above, run the
+following commands against the new CUDA build.
+
+```sh
+bazel test //poker:scan_layout_test
+bazel test --config=cuda //poker:gpu_test //poker/...
+bazel build --config=cuda //poker:river
+python3 -B poker/benchmark/gpu/compare_traversal.py /tmp/river-before \
+    --iterations 400 --repeat 4 --cases plo6 plo5 > /tmp/packed-rivers.csv
+python3 -B poker/benchmark/gpu/compare_traversal.py /tmp/river-before \
+    --iterations 100 --repeat 2 --cases plo4 turn4-full-mixed turn5 turn6 flop4 flop5 flop6 > /tmp/packed-streets.csv
+python3 -B poker/benchmark/gpu/compare_traversal.py /tmp/river-before \
+    --terminals --iterations 20 --repeat 2 --cases plo5 plo6 turn4 flop4 > /tmp/packed-stream.csv
+```
+
+These are medians in milliseconds on the RTX 3060 for full traversal
+with exact chance and FP32 DCFR. Each comparison uses the same iteration
+count and one final CPU best response. The timings measure fixed work.
+The flop cases use a pot-sized stack and all-in openings.
+
+| Case | Iterations | Loop before → after | Loop change | Process before → after |
+|---|---:|---:|---:|---:|
+| plo6 | 400 | 2,090 → 1,540 | −26.4% | 2,603 → 2,014 |
+| plo5 | 400 | 916 → 805 | −12.1% | 1,344 → 1,259 |
+| plo4 | 100 | 29.4 → 28.2 | −3.9% | 450 → 444 |
+| turn4-full-mixed | 100 | 681 → 651 | −4.3% | 1,207 → 1,196 |
+| turn5 | 100 | 79.2 → 78.8 | −0.5% | 553 → 545 |
+| turn6 | 100 | 68.5 → 66.8 | −2.5% | 573 → 524 |
+| flop4 | 100 | 164.7 → 167.5 | +1.7% | 854 → 783 |
+| flop5 | 100 | 1,183 → 1,200 | +1.4% | 2,517 → 2,645 |
+| flop6 | 100 | 817 → 813 | −0.5% | 1,944 → 1,924 |
+
+The 44 full-traversal runs and 16 streaming runs matched the corresponding
+full-precision summaries. Explicit GPU allocations for full traversal were
+identical across builds. CPU setup uses two additional integers per subset
+of the board currently being built. In the short streaming check, loop
+times changed by −1.3% on PLO5, −10.3% on PLO6, +4.8% on turn4 and −0.6%
+on flop4. Two pairs per fixture give limited evidence for small differences.
+
+### Remaining GPU work
+
+Median shares of kernel time after grouping and interleaving, using three
+CUPTI traces of 80 iterations each. These exclude CPU time, copies and
+gaps. The two decision kernels are `descend` and `ascend`. The two chance
+kernels are `deal` and `average`. Percentages are rounded.
+
+| Case | Scan | Evaluate | Descend | Ascend | Deal | Average |
+|---|---:|---:|---:|---:|---:|---:|
+| plo6 | 36.3% | 58.0% | 2.5% | 3.2% | — | — |
+| plo5 | 44.4% | 44.8% | 4.7% | 6.1% | — | — |
+| turn4-full-mixed | 21.6% | 21.7% | 15.1% | 17.3% | 19.7% | 4.6% |
+| flop4 | 26.4% | 23.9% | 10.2% | 11.2% | 22.7% | 5.6% |
+| flop6 | 38.4% | 28.5% | 5.4% | 7.3% | 14.5% | 5.7% |
+
+```sh
+python3 -B poker/benchmark/gpu/profile_traversal.py --iterations 80 --repeat 3 \
+    --cases plo6 plo5 turn4-full-mixed flop4 flop6 --output /tmp/packed-profile
+```

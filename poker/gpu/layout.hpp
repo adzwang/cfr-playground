@@ -5,10 +5,19 @@
 namespace river {
 namespace plo {
 
-struct Segment {
-    int begin;
-    int end;
+// The first Job::short_lists segments are strided. The rest are contiguous.
+union Segment {
+    struct {
+        int first;
+        unsigned short count;
+        unsigned short stride;
+    } short_list;
+    struct {
+        int begin;
+        int end;
+    } long_list;
 };
+static_assert(sizeof(Segment) == 2 * sizeof(int), "Keep scan descriptors at two words");
 
 // Signed, one-based indices into a terminal's inclusive prefix sums.
 // Zero denotes an empty interval. Odd subsets subtract and even subsets add.

@@ -4,6 +4,7 @@
 
 #include "../omaha_turn.hpp"
 #include "blockers.hpp"
+#include "scan_layout.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -16,11 +17,10 @@ namespace river::plo {
 struct TerminalPlan {
     static constexpr size_t query_width = 32;
 
-    std::vector<Segment> segments;
+    ScanLayout scans;
     std::vector<int> columns;
     std::vector<QueryRow> rows;
     std::vector<Query> queries;
-    int short_lists = 0;
 
     // Transpose one warp at a time. Each hand still visits its subsets in
     // the same order, including when the final warp has fewer than 32 hands.
@@ -54,7 +54,7 @@ struct TerminalPlan {
         const auto& other = board.blockers[opponent];
         const auto& group = board.groups[opponent].group_of;
         const auto all = board.slot_count();
-        std::vector<Segment> lists(all + 1);
+        std::vector<BlockerList> lists(all + 1);
 
         auto each = [&](auto visit) {
             for (size_t i = 0; i < other.rows.size(); i++) {
@@ -65,20 +65,20 @@ struct TerminalPlan {
             }
         };
 
-        each([&](size_t id, size_t) { lists[id].end++; });
-        int size = 0;
-        for (auto& list : lists) {
-            const int count = list.end;
-            list = {size, size};
-            size += count;
-        }
+        each([&](size_t id, size_t) { lists[id].count++; });
+        scans.build(lists);
 
-        std::vector<HandRank> ranks(size);
-        columns.resize(size);
+        // Refill in rank order, writing directly to the final GPU layout.
+        // The per-list count doubles as a cursor during this pass.
+        for (auto& list : lists)
+            list.count = 0;
+        std::vector<HandRank> ranks(scans.entries);
+        columns.resize(scans.entries);
         each([&](size_t id, size_t i) {
-            const int j = lists[id].end++;
-            columns[j] = group.empty() ? i : group[i];
-            ranks[j] = other.rows[i].rank;
+            auto& list = lists[id];
+            const int offset = list.count++;
+            columns[list.slot(offset)] = group.empty() ? i : group[i];
+            ranks[list.rank_begin + offset] = other.rows[i].rank;
         });
 
         // Rank boundaries and subset membership stay fixed across all actions.
@@ -88,14 +88,17 @@ struct TerminalPlan {
             rows[i].first = pending.size();
             const auto& row = board.own_row(hero, i);
             auto append = [&](size_t id, int sign) {
-                const auto [begin, end] = lists[id];
-                if (begin == end) return;
-                const auto first = ranks.begin() + begin;
-                const auto [lo, hi] = std::equal_range(first, ranks.begin() + end, row.rank);
+                const auto& list = lists[id];
+                if (!list.count) return;
+                const auto first = ranks.begin() + list.rank_begin;
+                const auto end = first + list.count;
+                const auto [lo, hi] = std::equal_range(first, end, row.rank);
+                // A boundary points just past the final included rank.
+                // Store its prefix slot as a signed, one-based index.
                 auto index = [&](auto it) -> int {
-                    return it == first ? 0 : sign * (it - ranks.begin());
+                    return it == first ? 0 : sign * (list.slot(it - first - 1) + 1);
                 };
-                pending.push_back({index(lo), index(hi), sign * end});
+                pending.push_back({index(lo), index(hi), index(end)});
             };
 
             append(all, 1);
@@ -109,13 +112,6 @@ struct TerminalPlan {
                 pending.clear();
             }
         }
-
-        for (const auto& list : lists) {
-            if (list.begin != list.end) segments.push_back(list);
-        }
-        auto middle = std::partition(segments.begin(), segments.end(),
-                                     [](Segment s) { return s.end - s.begin <= 12; });
-        short_lists = middle - segments.begin();
     }
 };
 
@@ -178,11 +174,11 @@ void BoardPlans::upload(std::span<const Deals* const> boards, int hero) {
 
         TerminalPlan plan(*board, hero);
         auto& device = entry->second;
-        device.job.short_lists = plan.short_lists;
-        device.job.lists = int(plan.segments.size());
+        device.job.short_lists = plan.scans.short_lists;
+        device.job.lists = int(plan.scans.segments.size());
         device.job.hands = int(plan.rows.size());
         device.prefix_count = plan.columns.size();
-        pending.push_back({&device, append(lists, plan.segments), append(hands, plan.columns),
+        pending.push_back({&device, append(lists, plan.scans.segments), append(hands, plan.columns),
                            append(ranges, plan.rows), append(lookups, plan.queries)});
 
         // Limit staging memory even when one board has a very wide range.

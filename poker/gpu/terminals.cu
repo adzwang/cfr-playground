@@ -10,9 +10,10 @@ extern "C" __global__ void scan(const Job* jobs, const float* reaches, float* su
     float* prefix = sums + job.prefix;
 
     for (int i = id; i < job.short_lists; i += stride) {
-        const Segment list = job.segments[i];
+        const auto list = job.segments[i].short_list;
         float sum = 0;
-        for (int j = list.begin; j < list.end; ++j) {
+        for (int k = 0; k < list.count; ++k) {
+            const int j = list.first + k * list.stride;
             sum += reach[job.columns[j]];
             prefix[j] = sum;
         }
@@ -20,7 +21,7 @@ extern "C" __global__ void scan(const Job* jobs, const float* reaches, float* su
 
     const int lane = id % 32;
     for (int i = job.short_lists + id / 32; i < job.lists; i += stride / 32) {
-        const Segment list = job.segments[i];
+        const auto list = job.segments[i].long_list;
         float carry = 0;
         for (int base = list.begin; base < list.end; base += 32) {
             const int j = base + lane;

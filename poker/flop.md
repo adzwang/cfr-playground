@@ -118,8 +118,47 @@ equities against the full hero range. The CLI omits hands with no legal
 opponent. The C++ API preserves their positions with zero mass.
 
 This feature calculation takes time proportional to the product of the
-range sizes for a fixed deck. It streams pair results into per-hand totals.
-The CFR solver uses only the cached ranks and its existing blocker sweeps.
+range sizes for a fixed deck. The CPU streams pair results into per-hand
+totals. The CFR solver uses only the cached ranks and its existing blocker
+sweeps.
+
+## Persistent GPU equity
+
+For repeated training batches, build the CUDA version and keep one process
+open. The default evaluator is still the CPU. Both modes accept the same
+input lines and produce the same CSV columns.
+
+```sh
+bazel build --config=cuda //poker:equity
+bazel-bin/poker/equity --game=plo6 --gpu --stream --threads=6
+```
+
+Read the CSV header once at startup. Send one or more spot lines followed
+by a blank line, flush the input and read the output through its blank
+line. Repeat for the next batch. Close stdin to exit. Each request is
+buffered in host memory. Without `--stream`, the tool reads ordinary
+files in chunks of 256 lines and reuses the same evaluator until EOF.
+See [the Python benchmark](benchmark/flop_equity.py) for a pipe example.
+
+In C++, construct one [GpuEquity](omaha_equity.hpp) per calling thread.
+Pass a span of `EquitySpot` objects to `evaluate` for each batch. Results
+preserve spot order and hand order. A C++ batch may mix PLO4, PLO5 and
+PLO6 flops. Create, use and destroy the evaluator on the same thread.
+
+The evaluator uses the solver's per-thread CUDA context and embedded
+kernels. It uploads the universal rank table once and retains about
+37 MiB of device buffers. Each request supplies fresh boards, hands
+and weights. The [first kernel](gpu/equity.cu) ranks every hand on
+1,176 runouts. The second counts wins and ties for compatible pairs.
+The CPU then applies the current range weights in the same order as the
+CPU-only evaluator. No learned strategy or feature result is cached.
+
+The [batcher](gpu/equity.cpp) groups up to 128 flops and 4,096 hands
+total. It splits more than 131,072 compatible matchups into separate
+launches without recomputing the ranks. The C++ limit per flop is 4,096
+hands across both seats. Host memory for scores scales with the number
+of compatible pairs in the batch. The CLI retains its 1,024-hand limit
+per seat. See [the measurements](benchmark/README.md#persistent-gpu-equity).
 
 ## Estimate memory before training
 

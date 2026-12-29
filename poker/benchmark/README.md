@@ -17,6 +17,32 @@ their combined pot share and identical output on repeats. The default is
 three runs. These synthetic games need no hand histories. The
 [equity tool](../flop.md#exact-equity-without-betting) does no CFR training.
 
+## Persistent GPU equity
+
+```sh
+bazel build --config=cuda //poker:equity
+python3 -B poker/benchmark/flop_equity.py --compare-gpu --repeat 5 --cards 6 --games 16 --width 128
+bazel test --config=cuda //poker:gpu_test --test_filter='GpuEquity.*'
+```
+
+The comparison starts two [streaming workers](../flop.md#persistent-gpu-equity)
+and checks each CSV response byte for byte. It reports startup separately,
+discards one warm-up per worker and alternates the order of the requests.
+The timings include input and output pipes, parsing, CUDA transfers and
+weighted reduction. They measure exact equity features only.
+
+Medians of five requests with six host threads on the RTX 3060. The GPU
+worker took 231–303 ms to start. Keeping it alive matters for small games.
+
+| Game | Flops | Hands per seat | CPU | GPU | Saved |
+|---|---:|---:|---:|---:|---:|
+| PLO4 | 16 | 64 | 44.09 ms | 8.00 ms | 36.09 ms (81.9%) |
+| PLO5 | 16 | 128 | 118.80 ms | 19.90 ms | 98.89 ms (83.2%) |
+| PLO6 | 16 | 128 | 106.29 ms | 20.80 ms | 85.49 ms (80.4%) |
+| PLO6 | 272 | 16 | 53.03 ms | 23.37 ms | 29.66 ms (55.9%) |
+| PLO6 | 6 | 512 | 464.51 ms | 124.61 ms | 339.90 ms (73.2%) |
+| PLO6 | 1 | 16 | 0.81 ms | 0.74 ms | 0.07 ms (8.5%) |
+
 ## First PLO profile
 
 ```sh

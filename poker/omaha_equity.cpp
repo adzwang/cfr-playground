@@ -1,6 +1,7 @@
 // Compare cached Omaha ranks and aggregate check-down equity by hand, opponent and turn.
 
 #include "omaha_equity.hpp"
+#include "equity/prepare.hpp"
 #include "omaha_ranks.hpp"
 
 #include <algorithm>
@@ -55,17 +56,10 @@ struct HandTotals {
     }
 };
 
-struct Score {
-    // At most 40 legal rivers per turn in heads-up PLO4. A tie scores one half-pot.
-    std::uint8_t rivers = 0;
-    std::uint8_t halves = 0;
-};
-
-void compare(const FlopRanks& table, size_t i, size_t j, HandTotals& oop, HandTotals& ip,
-             double oop_weight, double ip_weight) {
+equity::Counts compare(const FlopRanks& table, size_t i, size_t j) {
     const auto& left = table.rows[0][i];
     const auto& right = table.rows[1][j];
-    std::array<Score, deck_size> scores{};
+    equity::Counts scores{};
 
     for (size_t k = 0; k < table.runouts.size(); ++k) {
         if (!left[k] || !right[k]) continue;
@@ -73,16 +67,21 @@ void compare(const FlopRanks& table, size_t i, size_t j, HandTotals& oop, HandTo
         // Either drawn card can be the turn. The showdown result is identical.
         const int halves = (left[k] >= right[k]) + (left[k] > right[k]);
         const auto [a, b] = table.runouts[k];
-        scores[a].rivers++;
-        scores[b].rivers++;
-        scores[a].halves += halves;
-        scores[b].halves += halves;
+        scores.turns[a].rivers++;
+        scores.turns[b].rivers++;
+        scores.turns[a].halves += halves;
+        scores.turns[b].halves += halves;
     }
 
+    return scores;
+}
+
+void accumulate(const equity::Counts& scores, HandTotals& oop, HandTotals& ip, double oop_weight,
+                double ip_weight) {
     int count = 0;
     int points = 0;
     for (CardId turn = 0; turn < deck_size; ++turn) {
-        const auto [rivers, halves] = scores[turn];
+        const auto [rivers, halves] = scores.turns[turn];
         count += rivers;
         points += halves;
 
@@ -102,12 +101,10 @@ void compare(const FlopRanks& table, size_t i, size_t j, HandTotals& oop, HandTo
     ip.matchup.add((count - .5 * points) / count, oop_weight);
 }
 
-}  // namespace
-
-std::array<std::vector<FlopEquity>, 2> flop_equity(std::string_view flop,
-                                                   const std::array<Range, 2>& ranges) {
+// Both backends reduce integer counts in physical hand order. This keeps
+// weighted sums and strict equity thresholds identical even for decimal weights.
+EquityResult reduce(const std::array<Range, 2>& ranges, auto scores) {
     const auto& [left, right] = ranges;
-    const FlopRanks table(flop, ranges);
     std::array<std::vector<HandTotals>, 2> totals;
     std::array<std::vector<std::uint64_t>, 2> masks;
 
@@ -121,13 +118,14 @@ std::array<std::vector<FlopEquity>, 2> flop_equity(std::string_view flop,
         }
     }
 
-    // Stream matchups without allocating a quadratic table of scores.
+    // On the CPU the callback computes one matchup at a time. On the GPU it
+    // supplies the next result downloaded from the current batch.
     double mass = 0;
     for (size_t i = 0; i < left.size(); ++i) {
         for (size_t j = 0; j < right.size(); ++j) {
             if (masks[0][i] & masks[1][j]) continue;
 
-            compare(table, i, j, totals[0][i], totals[1][j], left[i].weight, right[j].weight);
+            accumulate(scores(i, j), totals[0][i], totals[1][j], left[i].weight, right[j].weight);
             mass += left[i].weight * right[j].weight;
         }
     }
@@ -151,5 +149,36 @@ std::array<std::vector<FlopEquity>, 2> flop_equity(std::string_view flop,
     }
     return result;
 }
+
+}  // namespace
+
+EquityResult flop_equity(std::string_view flop, const std::array<Range, 2>& ranges) {
+    const FlopRanks table(flop, ranges);
+    return reduce(ranges, [&](size_t i, size_t j) { return compare(table, i, j); });
+}
+
+EquityResult equity::aggregate(const std::array<Range, 2>& ranges, std::span<const Counts> scores) {
+    size_t next = 0;
+    auto result = reduce(ranges, [&](size_t, size_t) -> const Counts& {
+        if (next == scores.size()) throw std::logic_error("Missing GPU matchup");
+        return scores[next++];
+    });
+    if (next != scores.size()) throw std::logic_error("Unexpected GPU matchup");
+    return result;
+}
+
+#ifndef POKER_CUDA
+struct GpuEquity::Impl {};
+
+GpuEquity::GpuEquity(size_t) {
+    throw std::invalid_argument("GPU equity requires bazel build --config=cuda //poker:equity");
+}
+
+GpuEquity::~GpuEquity() = default;
+
+std::vector<EquityResult> GpuEquity::evaluate(std::span<const EquitySpot>) {
+    throw std::logic_error("GPU equity unavailable");
+}
+#endif
 
 }  // namespace river::plo

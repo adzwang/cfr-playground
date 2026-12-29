@@ -20,7 +20,14 @@ cc_binary(
 
 genrule(
     name = "terminal_source",
-    srcs = ["gpu/layout.hpp", "gpu/terminals.cu", "gpu/traversal.cu", "gpu/bitsets.cu"],
+    srcs = [
+        "gpu/layout.hpp",
+        "gpu/terminals.cu",
+        "gpu/traversal.cu",
+        "gpu/bitsets.cu",
+        "equity/layout.hpp",
+        "gpu/equity.cu",
+    ],
     outs = ["gpu/terminals.inc"],
     cmd = "cat $(SRCS) | $(execpath :compile_ptx) > $@",
     tags = ["manual"],
@@ -37,6 +44,8 @@ cc_library(
     srcs = [
         "betting_tree.cpp",
         "betting_tree.hpp",
+        "equity/layout.hpp",
+        "equity/prepare.hpp",
         "holdem.cpp",
         "omaha.cpp",
         "omaha_cards.cpp",
@@ -58,6 +67,7 @@ cc_library(
             "gpu/bitsets.hpp",
             "gpu/blockers.hpp",
             "gpu/device.hpp",
+            "gpu/equity.cpp",
             "gpu/kernels.cpp",
             "gpu/kernels.hpp",
             "gpu/traversal.cpp",
@@ -229,6 +239,7 @@ cc_test(
     name = "gpu_test",
     srcs = [
         "gpu/kernels.hpp",
+        "gpu/equity_test.cpp",
         "gpu/terminals_test.cpp",
     ],
     copts = COPTS,

@@ -34,37 +34,21 @@ struct Level {
     int width = 0;
 };
 
-struct Batch {
-    size_t first;
-    int count = 0;
-    int scan_width = 0;
-    int hands = 0;
-    size_t prefixes = 0;
-};
-
 struct Leaves {
     std::vector<Job> jobs;
-    std::vector<Batch> batches;
+    std::vector<BlockerBatch> batches;
     size_t showdowns = 0;
 
     void append(const DevicePlan& board, const Node& node, int hero, int reach, int values) {
-        if (batches.empty() || batches.back().count == 65535 ||
-            batches.back().prefixes + board.prefix_count > prefix_limit)
-            batches.push_back({jobs.size()});
-
-        auto& batch = batches.back();
         auto job = board.job;
-        job.prefix = index(batch.prefixes);
         job.reach = reach;
         job.values = values;
         job.showdown = node.kind == Kind::Showdown;
         job.payoff = hero && !job.showdown ? -node.payoff : node.payoff;
-        jobs.push_back(job);
-
-        batch.count++;
-        batch.prefixes += board.prefix_count;
-        batch.scan_width = std::max(batch.scan_width, board.scan_width());
-        batch.hands = std::max(batch.hands, job.hands);
+        if (batches.empty() || !batches.back().try_append(jobs, board, job)) {
+            batches.push_back({jobs.size()});
+            batches.back().try_append(jobs, board, job);
+        }
         showdowns += job.showdown;
     }
 };
@@ -218,7 +202,7 @@ struct GpuTraversal::Impl {
     std::vector<DeviceLevel> levels;
     Table<ChanceLink> links;
     Table<Job> jobs[2];
-    std::vector<Batch> batches[2];
+    std::vector<BlockerBatch> batches[2];
     size_t showdowns[2];
     Buffer<float> regrets, sums, policy;
     std::unique_ptr<Buffer<float>> reach, values, prefix;
@@ -279,8 +263,9 @@ struct GpuTraversal::Impl {
 
         for (const auto& batch : batches[hero]) {
             const auto start = jobs[hero].at(batch.first);
-            launch_rows(scan, batch.scan_width, batch.count, start, reach->address,
+            launch_rows(scan, batch.scan_width, batch.scans, start, reach->address,
                         prefix->address);
+            stats.gpu_scans += batch.scans;
             launch_rows(evaluate, batch.hands, batch.count, start, prefix->address,
                         values->address);
         }

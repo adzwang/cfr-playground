@@ -44,6 +44,43 @@ public:
 
 inline constexpr size_t prefix_limit = 4 * 1024 * 1024;
 
+// Consecutive leaves can use the same opponent reach on the same board.
+// Keep the jobs that build prefix sums at the front, then evaluate every
+// job using its own payoff and output offset. Reuse never crosses a batch.
+struct BlockerBatch {
+    size_t first = 0;
+    int count = 0;
+    int scans = 0;
+    int scan_width = 0;
+    int hands = 0;
+    size_t prefixes = 0;
+
+    bool try_append(std::vector<Job>& jobs, const DevicePlan& plan, Job job) {
+        if (count == 65535) return false;  // CUDA grid height limit
+
+        const Job* last = scans ? &jobs[first + scans - 1] : nullptr;
+        const bool reuse = last && last->segments == job.segments && last->reach == job.reach;
+        if (reuse) {
+            job.prefix = last->prefix;
+        } else {
+            // An oversized board can still run alone.
+            if (count && prefixes + plan.prefix_count > prefix_limit) return false;
+            job.prefix = prefixes;
+            prefixes += plan.prefix_count;
+            scan_width = std::max(scan_width, plan.scan_width());
+        }
+
+        jobs.push_back(job);
+        if (!reuse) {
+            std::swap(jobs[first + scans], jobs.back());
+            scans++;
+        }
+        count++;
+        hands = std::max(hands, job.hands);
+        return true;
+    }
+};
+
 // Each row owns a separate job. Wide rows use a grid-stride loop in the kernel.
 template <typename... Args>
 void launch_rows(CUfunction kernel, int width, int height, Args... args) {

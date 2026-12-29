@@ -34,6 +34,9 @@ record, the terminal batch counts and the size of the final download.
   tracing. The loop includes the final best-response check. Whole-process time
   also includes startup, compilation, setup, EV and teardown. The context
   creation time is a traced driver measurement.
+* `scan_rows` and `evaluate_rows` count the jobs across all batches using
+  the observed CUDA grid heights. The profiler checks these against
+  `gpu_scans` when available and the sum of folds and showdowns.
 * `gap_pct` is the percentage of time between the first kernel start and last
   kernel finish outside these kernels on the solver's single stream. It can
   include scheduling delays. Small launches have fewer blocks than the GPU
@@ -70,6 +73,9 @@ first and stops if the full-precision solver summaries differ. It uses the
 normal solver without CUPTI instrumentation. Pass `--cases plo6 turn6 flop6`
 to select a subset. Each CSV row records one solve. The `gpu_bytes` column
 counts explicit solver buffers and excludes driver and context memory.
+Use `--terminals` to compare the single-worker streaming mode. It does
+not report device bytes. The scan count is blank for builds predating
+the counter.
 
 ## RTX 3060 kernel times before interleaving
 
@@ -138,3 +144,49 @@ The small PLO4 flop had the largest apparent slowdown. Repeating it with
 `--cases flop4 --iterations 400 --repeat 6` gave 599.2 ms before and 602.7 ms
 after (+0.6%). All 12 summaries agreed. There is little evidence of a
 speed benefit for this case.
+
+## Reusing scans for consecutive leaves
+
+The [batch builder](../../gpu/blockers.hpp) puts the jobs that produce
+prefix sums first. The scan kernel runs only those rows. The evaluation
+kernel runs every row, writing each action's value to its original offset.
+Two adjacent leaves share a scan only within one board, batch and player pass.
+
+* Full traversal assigns distinct offsets to opponent actions and runouts
+  when it builds the schedule. Hero's own actions can retain the same
+  opponent offset, so matching offsets are sufficient on a given board.
+* In streaming mode the CPU can overwrite a reach vector between actions.
+  The solver compares every weight against the staged copy before reusing
+  its offset. This can also catch numerically identical ranges reached
+  through separate actions. Output order still follows the CPU traversal.
+
+For these results the saved binary was built from `84ff66c`, which already
+interleaves hero queries. Each row reports medians for four pairs of
+100-iteration solves on an RTX 3060 with exact chance and FP32 DCFR.
+The comparison checks the full-precision CLI summary on every run.
+Times are in milliseconds. Scans and leaves are totals per iteration
+across both player passes. Previously every leaf required one scan.
+
+| Case | Scans / leaves | Loop before → after | Loop change | Wall before → after |
+|---|---:|---:|---:|---:|
+| plo4 | 260 / 346 | 31.0 → 29.0 | −6.3% | 452 → 449 |
+| plo5 | 260 / 346 | 277.8 → 239.5 | −13.8% | 738 → 681 |
+| plo6 | 260 / 346 | 594.0 → 541.1 | −8.9% | 1,044 → 1,007 |
+| turn4-full-mixed | 185,741 / 224,428 | 663.0 → 656.2 | −1.0% | 1,181 → 1,206 |
+| flop4 | 37,832 / 42,536 | 157.6 → 154.0 | −2.3% | 747 → 733 |
+
+The scan savings are exact for these trees. Small timing differences are
+sensitive to run-to-run variation. Explicit device memory decreased 12.6%
+on the PLO4 river and 2.5% on the flop and stayed unchanged elsewhere.
+A separate CUPTI run confirmed the job counts on PLO6 and the mixed turn.
+
+```sh
+python3 -B poker/benchmark/gpu/compare_traversal.py /tmp/river-before \
+    --cases plo4 plo5 plo6 turn4-full-mixed flop4 > /tmp/reuse.csv
+python3 -B poker/benchmark/gpu/compare_traversal.py /tmp/river-before \
+    --terminals --iterations 20 --repeat 2 --cases plo4 plo5 plo6 turn4 flop4 > /tmp/stream.csv
+```
+
+The shorter streaming check matched the original summaries on all five
+fixtures. Median loop times changed by +3.0%, −7.2%, −7.4%, −8.5% and
+−10.6%, respectively. Two pairs per fixture give a preliminary estimate.

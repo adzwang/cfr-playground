@@ -84,6 +84,14 @@ With `--stats`, `gpu_bytes` counts explicit device buffers for full traversal.
 The benchmark rotates the three modes and reports process wall time including
 startup and a separate iteration time including evaluation checkpoints.
 
+Both modes share a blocker scan when consecutive leaves in a batch have
+the same board and opponent reach. For example, when hero faces a river
+bet, folding and calling both use the opponent's betting range. Each action
+still gets its own payoff. The solver rebuilds the sums for every player
+pass. With `--stats`, the number of scans saved is
+`gpu_folds + gpu_showdowns - gpu_scans`. A single batch can run many scans.
+See [GPU profiling](benchmark/gpu/PROFILE.md) for a before-and-after benchmark.
+
 ## Benchmarks and verification
 
 The test targets use GoogleTest. To run one suite or case, use Bazel's test filter.

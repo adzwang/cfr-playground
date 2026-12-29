@@ -64,8 +64,50 @@ TEST(Gpu, BlockerQueriesMatchDoubleSweeps) {
         batch.end();
     }
     EXPECT_EQ(stats.gpu_batches, 2u);
+    EXPECT_EQ(stats.gpu_scans, 24u);  // Each fold shares a scan with the following showdown.
     EXPECT_EQ(stats.gpu_showdowns, 24u);
     EXPECT_EQ(stats.gpu_folds, 24u);
+}
+
+TEST(Gpu, StreamedScansRespectChangedWeightsBoardsAndBatchBoundaries) {
+    const Spot spot{"AcKd8c7h2c", {"QsJhTh9h", "QdJsTs9s"}, 100, 400, {100}, {}, Game::PLO4};
+    const plo::Deals first(spot);
+    const plo::Deals second(spot);
+    SolveStats stats;
+    plo::TerminalBatch batch(stats);
+
+    // Reuse the producer's backing array even when its contents change.
+    // Three identical rows start at index 2, then the board changes.
+    auto produce = [&]() -> std::generator<plo::Terminal> {
+        std::array<float, 1> reach{};
+        for (int i = 0; i < 513; i++) {
+            reach[0] = std::min(i, 2) * 0.25f;
+            co_yield plo::Terminal{i < 5 ? &first : &second, reach, float(i + 1), false};
+        }
+    };
+
+    batch.begin(Player::OOP, produce());
+    for (int i = 0; i < 513; i++) {
+        std::array<float, 1> result;
+        batch.consume({i < 5 ? &first : &second, {}, float(i + 1), false}, result);
+        EXPECT_EQ(result[0], std::min(i, 2) * 0.25f * (i + 1));
+    }
+    batch.end();
+    EXPECT_EQ(stats.gpu_folds, 513u);
+    EXPECT_EQ(stats.gpu_batches, 2u);
+    EXPECT_EQ(stats.gpu_scans, 5u);  // Three weights, a board change and a new batch.
+}
+
+TEST(Gpu, TraversalSharesOnlyTheRespondersFoldAndCallScan) {
+    // Check/check and two possible bets with fold/call replies give five
+    // leaves per pass. Only one bet has hero as the responding player.
+    const Spot spot{"AcKd8c7h2c", {"AKQJ&ds", "QJT9&ds"}, 100, 100, {100}, {}, Game::PLO4};
+    SolveConfig config{.max_iterations = 3, .fp32 = true, .gpu_traversal = true};
+    const auto result = solve(spot, config);
+    EXPECT_EQ(result.stats.gpu_folds, 12u);
+    EXPECT_EQ(result.stats.gpu_showdowns, 18u);
+    EXPECT_EQ(result.stats.gpu_scans, 24u);
+    EXPECT_EQ(result.stats.gpu_batches, 6u);
 }
 
 TEST(Gpu, UnequalQueryCountsAcrossWarpBoundaries) {

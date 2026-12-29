@@ -227,6 +227,15 @@ void reserve(std::unique_ptr<Buffer<float>>& buffer, size_t count) {
 }  // namespace
 
 struct TerminalBatch::Impl {
+    // Jobs can move when grouping scans. Results stay in traversal order.
+    struct Output {
+        const Deals* board;
+        int values;
+        int hands;
+        float payoff;
+        bool showdown;
+    };
+
     SolveStats& stats;
     gpu::Context context;
     gpu::Module module{terminal_source};
@@ -237,7 +246,7 @@ struct TerminalBatch::Impl {
     std::unique_ptr<Buffer<float>> input, prefix, output;
     std::vector<Job> jobs;
     std::vector<float> reaches, results;
-    std::vector<const Deals*> boards;
+    std::vector<Output> outputs;
     std::optional<std::generator<Terminal>> stream;
     std::optional<std::ranges::iterator_t<std::generator<Terminal>>> cursor;
     int hero = 0;
@@ -248,10 +257,10 @@ struct TerminalBatch::Impl {
     void refill() {
         next = 0;
         jobs.clear();
-        boards.clear();
+        outputs.clear();
         reaches.clear();
-        size_t prefixes = 0, values = 0;
-        int scan_width = 0, hands = 0;
+        size_t values = 0;
+        BlockerBatch batch;
 
         while (jobs.size() < batch_limit && *cursor != stream->end()) {
             const Terminal leaf = **cursor;
@@ -260,42 +269,42 @@ struct TerminalBatch::Impl {
             const auto& device = plans.get(leaf.board, hero);
             Job job = device.job;
 
-            // A particularly wide range can still run as a single job.
-            if (!jobs.empty() &&
-                (prefixes + device.prefix_count > prefix_limit || values + job.hands > row_limit ||
-                 reaches.size() + leaf.reach.size() > row_limit))
+            // The generator overwrites reach buffers between actions. Compare
+            // against the staged copy, even when the source pointer is unchanged.
+            const bool reuse =
+                !outputs.empty() && outputs.back().board == leaf.board &&
+                std::ranges::equal(leaf.reach, std::span(reaches).last(leaf.reach.size()));
+            if (!jobs.empty() && (values + job.hands > row_limit ||
+                                  (!reuse && reaches.size() + leaf.reach.size() > row_limit)))
                 break;
 
-            job.reach = reaches.size();
-            job.prefix = prefixes;
+            job.reach = reuse ? reaches.size() - leaf.reach.size() : reaches.size();
             job.values = values;
             job.payoff = leaf.payoff;
             job.showdown = leaf.showdown;
+            if (!batch.try_append(jobs, device, job)) break;
 
-            jobs.push_back(job);
-            boards.push_back(leaf.board);
-            reaches.insert(reaches.end(), leaf.reach.begin(), leaf.reach.end());
-            prefixes += device.prefix_count;
+            outputs.push_back({leaf.board, job.values, job.hands, leaf.payoff, leaf.showdown});
+            if (!reuse) reaches.insert(reaches.end(), leaf.reach.begin(), leaf.reach.end());
             values += job.hands;
-            hands = std::max(hands, job.hands);
-            scan_width = std::max(scan_width, device.scan_width());
             ++*cursor;
         }
 
         if (jobs.empty()) throw std::logic_error("GPU terminal stream ended early");
 
         reserve(input, reaches.size());
-        reserve(prefix, prefixes);
+        reserve(prefix, batch.prefixes);
         reserve(output, values);
         results.resize(values);
         check(cuMemcpyHtoD(device_jobs.address, jobs.data(), jobs.size() * sizeof(Job)));
         check(cuMemcpyHtoD(input->address, reaches.data(), reaches.size() * sizeof(float)));
-        launch_rows(scan, scan_width, jobs.size(), device_jobs.address, input->address,
+        launch_rows(scan, batch.scan_width, batch.scans, device_jobs.address, input->address,
                     prefix->address);
-        launch_rows(evaluate, hands, jobs.size(), device_jobs.address, prefix->address,
+        launch_rows(evaluate, batch.hands, batch.count, device_jobs.address, prefix->address,
                     output->address);
         check(cuMemcpyDtoH(results.data(), output->address, values * sizeof(float)));
         stats.gpu_batches++;
+        stats.gpu_scans += batch.scans;
     }
 };
 
@@ -310,10 +319,10 @@ void TerminalBatch::begin(Player player, std::generator<Terminal> leaves) {
 
 void TerminalBatch::consume(const Terminal& leaf, std::span<float> values) {
     auto& batch = *impl;
-    if (batch.next == batch.jobs.size()) batch.refill();
+    if (batch.next == batch.outputs.size()) batch.refill();
 
-    const auto& job = batch.jobs[batch.next];
-    if (leaf.board != batch.boards[batch.next] || values.size() != size_t(job.hands) ||
+    const auto& job = batch.outputs[batch.next];
+    if (leaf.board != job.board || values.size() != size_t(job.hands) ||
         job.payoff != leaf.payoff || job.showdown != leaf.showdown)
         throw std::logic_error("GPU terminal order differs from traversal");
 
@@ -326,7 +335,7 @@ void TerminalBatch::consume(const Terminal& leaf, std::span<float> values) {
 }
 
 void TerminalBatch::end() {
-    if (impl->next != impl->jobs.size() || *impl->cursor != impl->stream->end())
+    if (impl->next != impl->outputs.size() || *impl->cursor != impl->stream->end())
         throw std::logic_error("Unconsumed GPU terminals");
     impl->cursor.reset();
     impl->stream.reset();

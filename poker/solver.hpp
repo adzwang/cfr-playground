@@ -123,6 +123,7 @@ struct SolveStats {
     size_t blocker_slots = 0;
     size_t gpu_bytes = 0;  // Full traversal device buffers, excluding CUDA driver overhead
     size_t gpu_batches = 0;
+    size_t gpu_scans = 0;  // Opponent reach rows scanned across all terminal batches
     size_t gpu_folds = 0;
     size_t gpu_showdowns = 0;
     double iteration_seconds = 0;  // Training loop including best-response checkpoints

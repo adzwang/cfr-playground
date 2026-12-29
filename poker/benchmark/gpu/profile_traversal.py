@@ -62,6 +62,8 @@ def trace_summary(path, stats, sms):
         if kind == "kernel":
             if name not in KERNELS:
                 raise ValueError(f"Unclassified CUDA kernel {name}")
+            if name in ("scan", "evaluate"):
+                extra[name + "_rows"] += int(row["grid_y"])
             # An SM is a streaming multiprocessor. A block runs on a single SM.
             if int(row["grid_x"]) * int(row["grid_y"]) < sms:
                 extra["small_launches"] += 1
@@ -87,6 +89,11 @@ def trace_summary(path, stats, sms):
         raise ValueError("Missing or unmatched CUPTI kernel records")
     if calls["scan"] != int(stats["gpu_batches"]) or calls["scan"] != calls["evaluate"]:
         raise ValueError("Incorrect number of terminal batches")
+    leaves = int(stats["gpu_folds"]) + int(stats["gpu_showdowns"])
+    if extra["evaluate_rows"] != leaves or extra["scan_rows"] > leaves:
+        raise ValueError("Incorrect number of terminal evaluations or blocker scans")
+    if "gpu_scans" in stats and extra["scan_rows"] != int(stats["gpu_scans"]):
+        raise ValueError("Blocker scan count disagrees with the solver")
     if sizes["download"] * 2 != int(stats["training_bytes"]) or calls["download"] != 1:
         raise ValueError("Expected one final strategy sum transfer")
     return times, calls, sizes, max(ends) - min(starts), extra
@@ -123,7 +130,7 @@ def profile(args, tmp, env):
                           "profiled_loop_ms", "kernel_span_ms", "kernel_ms", "launch_api_ms",
                           "upload_bytes", "download_bytes", "gpu_bytes", "gap_chips",
                           "launches", "small_launches", "small_kernel_ms", "context_ms",
-                          "gap_pct", "trace_overhead_pct"])
+                          "gap_pct", "trace_overhead_pct", "scan_rows", "evaluate_rows"])
         detail.writerow(["case", "trial", "operation", "calls", "total_ms", "mean_us"])
         for case in args.cases:
             cmd = [binary, *arguments(case, args.iterations), "--gpu-traversal",
@@ -154,7 +161,8 @@ def profile(args, tmp, env):
                                   extra["small_ns"] / 1e6, extra["context_ns"] / 1e6,
                                   100 * (span - gpu) / span,
                                   100 * (float(stats["iteration_seconds"]) /
-                                         float(baseline["iteration_seconds"]) - 1)])
+                                         float(baseline["iteration_seconds"]) - 1),
+                                  extra["scan_rows"], extra["evaluate_rows"]])
                 for op, ns in times.items():
                     detail.writerow([case, trial, op, counts[op], ns / 1e6, ns / counts[op] / 1e3])
                 samples.append({k: 100 * times[k] / gpu for k in KERNELS})

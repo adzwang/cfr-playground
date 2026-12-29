@@ -2,6 +2,21 @@
 
 Run from the repository root.
 
+## CPU flop equity
+
+```sh
+bazel build //poker:equity
+python3 -B poker/benchmark/flop_equity.py --cards 6 --games 272 --width 16 --threads 6
+python3 -B poker/benchmark/flop_equity.py --cards 4 --games 18 --width 64 --threads 6
+```
+
+The benchmark generates seeded weighted ranges with the specified number
+of hands per seat. It measures whole processes including table construction,
+input parsing, exact runouts and CSV output. It checks both seats' masses,
+their combined pot share and identical output on repeats. The default is
+three runs. These synthetic games need no hand histories. The
+[equity tool](../flop.md#exact-equity-without-betting) does no CFR training.
+
 ## First PLO profile
 
 ```sh

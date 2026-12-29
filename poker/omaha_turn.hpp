@@ -73,10 +73,13 @@ public:
     }
 
 private:
-    Runouts(Game game, const std::string& board, const Deals& parent, bool export_hands,
-            std::span<const SuitPermutation> symmetries);
+    struct RiverRanks;
 
-    static bool deal(const std::string& board, const Deals& parent, CardId card, Deals& child);
+    Runouts(Game game, const std::string& board, const Deals& parent, bool export_hands,
+            std::span<const SuitPermutation> symmetries, const RiverRanks* ranks = nullptr);
+
+    static bool deal(const std::string& board, const Deals& parent, CardId card, Deals& child,
+                     const RiverRanks* cached);
 };
 
 }  // namespace river::plo

@@ -161,6 +161,9 @@ makes the pot P + 2B. A pot-sized raise brings your total contribution to
 * [omaha_cards.cpp](omaha_cards.cpp) caches the best of ten board triples for each pair
   of hole cards. A PLO6 hand needs 15 pair lookups. The evaluator follows
   the [two-hole-card and three-board-card rule](https://www.pokerstars.com/poker/learn/news/pot-limit-6-card-omaha-now-running-on-pokerstars/).
+  For flop starts the [flop rank cache](flop.md#how-the-flop-rank-cache-works)
+  shares work across boards. The same cache powers the standalone
+  [exact equity tool](flop.md#exact-equity-without-betting).
 * [omaha.cpp](omaha.cpp) accumulates opponent reach by hole-card subset.
   To find compatible mass, start with total reach, subtract the single-card
   masses, add back pairs, subtract triples and continue through the full

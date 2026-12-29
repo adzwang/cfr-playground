@@ -58,6 +58,69 @@ Flop training and evaluation enumerate every legal runout. The
 Start with `--summary` to avoid exporting every table. Without it, histories include both physical cards,
 for example `root/check/check/turn-2d/check/check/river-3h`.
 
+## How the flop rank cache works
+
+The [CPU rank cache](omaha_ranks.cpp) runs during setup for both CPU and
+GPU flop solves. In PLO6, six hole cards give 15 possible pairs. Five
+public cards give ten possible triples. Evaluating each combination
+directly would require 150 five-card evaluations per hand on each final
+board. The previous solver already shared pair scores across hands on a
+single board. The cache also shares work across boards.
+
+1. Once per process, rank the 91 possible pairs of hole-card ranks against
+   the 455 possible triples of board ranks, allowing repeated ranks.
+   Use the same five-card evaluator for ordinary hands and flushes.
+2. For each private hand, keep the best hole pair for each triple.
+   Store one row for mixed suits and one for each of the four flush suits.
+3. For a completed board, read one score per triple and take the maximum
+   of the ten. For a triple of one suit, the corresponding row includes
+   the best ordinary score as well as any eligible flush.
+
+With Q♣ J♣ T♣ on the board, A♣ K♣ makes a royal flush and A♣ K♥ makes a
+straight. Their ranks are identical. Omaha requires exactly two hole cards,
+so even four clubs on the board cannot give a player with only one club
+a flush. Other triples can also make a full house or quads that beat a flush.
+
+On a fixed flop there are 1,176 unordered pairs of remaining public cards.
+Each hand temporarily needs 1,176 four-byte ranks (4,704 bytes). Blocked
+entries are zero. Both orders of a pair use the same final rank, while the
+solver keeps their betting histories separate. The temporary rows are
+released before training. Solves starting on the turn or river continue
+to use the [single-board evaluator](omaha_cards.cpp).
+
+## Exact equity without betting
+
+For check-down equity, use [flop_equity](omaha_equity.hpp) in C++ or
+the batch tool below. It enumerates every legal runout against each
+compatible opposing hand. A win counts as one and a tie as half.
+These values describe showdowns with no further betting.
+
+```sh
+bazel build //poker:equity
+echo 'demo Qc7s8c 1530 2920 1 AsKsAd5d4cKc QdJsTc9h8s6d,QhJcTs9c8h6h:0.4' \
+    | bazel-bin/poker/equity --game=plo6 --threads=6
+```
+
+Each input line contains `id flop pot stack iterations oop_range ip_range`.
+The three integers preserve the training input format and have no effect
+on equity. The CLI defaults to PLO6, accepts PLO4 and PLO5, and limits
+each seat to 1,024 hands. Threads split independent flops, preserving
+input order. The C++ API accepts parsed ranges without this CLI limit.
+
+The example gives OOP 46.7181% equity against the two weighted hands.
+In the CSV, seat 0 is OOP. `mass` is a hand's share of the compatible
+deals for its seat and `eq` is its conditional equity. The `match_*`
+columns describe how that equity varies by opposing hand, and `turn_*`
+describes how it varies by next card. The suffixes `std`, `low` and
+`high` mean weighted standard deviation and the weight fractions below
+25% and above 75%. The `villain` columns describe the opposing hands'
+equities against the full hero range. The CLI omits hands with no legal
+opponent. The C++ API preserves their positions with zero mass.
+
+This feature calculation takes time proportional to the product of the
+range sizes for a fixed deck. It streams pair results into per-hand totals.
+The CFR solver uses only the cached ranks and its existing blocker sweeps.
+
 ## Estimate memory before training
 
 ```sh
@@ -90,7 +153,7 @@ Use the same `--summary` setting when comparing with an actual solve.
 ## Check a result
 
 ```sh
-bazel test //poker:flop_test //poker:turn_verify --test_output=all
+bazel test //poker:omaha_equity_test //poker:flop_test //poker:turn_verify --test_output=all
 ```
 
 [GoogleTest](flop_test.cpp) checks card counts, betting, a known payoff,

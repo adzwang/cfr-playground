@@ -2,13 +2,22 @@
 
 #include "omaha_turn.hpp"
 #include "omaha_cards.hpp"
+#include "omaha_ranks.hpp"
 #include "omaha_symmetry.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 
 namespace river::plo {
+
+// A turn can remove more hands than just the ones holding its card.
+// Map the surviving physical hands back to their flop rows once per turn.
+struct Runouts::RiverRanks {
+    const FlopRanks::Columns& columns;
+    std::array<std::vector<const FlopRanks::Row*>, 2> rows;
+};
 
 size_t Runouts::estimate_bytes(size_t hands, size_t threads, Street street) {
     // Per card: ranked hands, blocker rows, initial reaches, group mappings,
@@ -18,12 +27,15 @@ size_t Runouts::estimate_bytes(size_t hands, size_t threads, Street street) {
     const size_t boards = street == Street::Flop ? max_turns * (1 + max_rivers) : max_rivers;
     const size_t cards = boards * (sizeof(Branch) + sizeof(Outcome) + hands * per_hand);
     const size_t levels = street == Street::Flop ? 2 : 1;
-    return cards + levels * threads * 2 * hands * sizeof(double);
+    const size_t ranks = street == Street::Flop ? hands * sizeof(FlopRanks::Row) : 0;
+    return cards + ranks + levels * threads * 2 * hands * sizeof(double);
 }
 
-bool Runouts::deal(const std::string& board, const Deals& parent, CardId card, Deals& child) {
+bool Runouts::deal(const std::string& board, const Deals& parent, CardId card, Deals& child,
+                   const RiverRanks* cached) {
     const bool showdown = board.size() == 10;
-    Board evaluator(board);
+    std::optional<Board> evaluator;
+    if (showdown && !cached) evaluator.emplace(board);
 
     child.sparse = parent.sparse;
     child.slots = parent.slots;
@@ -41,7 +53,10 @@ bool Runouts::deal(const std::string& board, const Deals& parent, CardId card, D
         for (unsigned i = 0; i < source.rows.size(); i++) {
             if (source.rows[i].mask & (1ULL << card)) continue;
 
-            if (showdown) ranks[i] = evaluator.evaluate(parent.hands[p][i]);
+            if (cached)
+                ranks[i] = (*cached->rows[p][i])[cached->columns[card]];
+            else if (evaluator)
+                ranks[i] = evaluator->evaluate(parent.hands[p][i]);
             order.push_back(i);
         }
 
@@ -74,7 +89,12 @@ Runouts::Runouts(const Spot& spot, const Deals& parent, const SolveConfig& confi
                                       : std::vector<SuitPermutation>{}) {}
 
 Runouts::Runouts(Game game, const std::string& board, const Deals& source, bool export_hands,
-                 std::span<const SuitPermutation> symmetries) {
+                 std::span<const SuitPermutation> symmetries, const RiverRanks* ranks) {
+    // Only the final ranks are independent of card order. The betting histories
+    // and chance weights below still distinguish turn-then-river from the reverse.
+    std::optional<FlopRanks> flop;
+    if (board.size() == 6) flop.emplace(board, source.hands);
+
     std::array<std::vector<double>, 2> chance_weight;
     const int denominator = deck_size - static_cast<int>(board.size() / 2) - 2 * hole_count(game);
     std::array<std::unordered_map<std::uint64_t, unsigned>, 2> indices;
@@ -102,7 +122,7 @@ Runouts::Runouts(Game game, const std::string& board, const Deals& source, bool 
 
         Deals ranked;
         const auto next_board = board + card_name(card);
-        if (!deal(next_board, source, card, ranked)) continue;
+        if (!deal(next_board, source, card, ranked, ranks)) continue;
 
         auto& branch = branches.emplace_back(std::move(ranked));
 
@@ -113,8 +133,18 @@ Runouts::Runouts(Game game, const std::string& board, const Deals& source, bool 
             if (suits[suit_of(card)] == suit_of(card)) fixed.push_back(suits);
         }
         branch.deals.group_suits(fixed);
-        if (next_board.size() == 8) {
-            branch.next.reset(new Runouts(game, next_board, branch.deals, export_hands, fixed));
+        if (flop) {
+            RiverRanks river{flop->columns[card], {}};
+            for (int p : {0, 1}) {
+                river.rows[p].reserve(branch.deals.hands[p].size());
+                for (const auto& hand : branch.deals.hands[p]) {
+                    const auto index = indices[p].at(hand.mask());
+                    river.rows[p].push_back(&flop->rows[p][index]);
+                }
+            }
+
+            branch.next.reset(
+                new Runouts(game, next_board, branch.deals, export_hands, fixed, &river));
         }
 
         auto include = [&](const SuitPermutation& suits) {

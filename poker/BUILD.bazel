@@ -41,7 +41,10 @@ cc_library(
         "omaha.cpp",
         "omaha_cards.cpp",
         "omaha_cards.hpp",
+        "omaha_equity.cpp",
         "omaha_range.cpp",
+        "omaha_ranks.cpp",
+        "omaha_ranks.hpp",
         "omaha_symmetry.cpp",
         "omaha_symmetry.hpp",
         "omaha_turn.cpp",
@@ -73,6 +76,7 @@ cc_library(
     }),
     hdrs = [
         "omaha.hpp",
+        "omaha_equity.hpp",
         "showdown.hpp",
         "solver.hpp",
     ],
@@ -82,6 +86,13 @@ cc_library(
         ":cuda_enabled": ["@local_cuda//:cuda"],
         "//conditions:default": [],
     }),
+)
+
+cc_binary(
+    name = "equity",
+    srcs = ["equity/main.cpp", "root_workers.hpp"],
+    copts = COPTS,
+    deps = [":solver"],
 )
 
 cc_binary(
@@ -122,6 +133,17 @@ cc_test(
     name = "reference_test",
     size = "small",
     srcs = ["reference_test.cpp"],
+    copts = COPTS,
+    deps = [
+        ":solver",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "omaha_equity_test",
+    size = "small",
+    srcs = ["omaha_equity_test.cpp"],
     copts = COPTS,
     deps = [
         ":solver",

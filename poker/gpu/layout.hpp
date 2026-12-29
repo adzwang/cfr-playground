@@ -97,7 +97,7 @@ struct Decision {
     int children[2];
     int actor;
     int actions;
-    int policy;
+    int policy;  // First entry in both the regret and strategy sum arrays.
     ReachRow reach;
     int next_reach;
 };

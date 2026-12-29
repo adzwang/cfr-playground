@@ -8,11 +8,21 @@ __device__ unsigned lower_bits(int count) {
 
 // Four consecutive opponents have 16 possible compatible subsets. All
 // hero hands in this block share the same weighted sums for each subset.
-__device__ void subset_sums(float* sums, const float* reach, int first, int opponents) {
+__device__ void subset_sums(unsigned* active, float* sums, const float* reach, int first,
+                            int opponents) {
     float weight[4];
     #pragma unroll
     for (int i = 0; i < 4; i++)
         weight[i] = first + i < opponents ? reach[first + i] : 0;
+
+    // Eight lanes cover one 32-hand mask. Share its activity across heroes.
+    // A whole warp can skip building tables if all four masks are empty.
+    const bool any = weight[0] != 0 || weight[1] != 0 || weight[2] != 0 || weight[3] != 0;
+    const unsigned live = __ballot_sync(0xffffffffu, any);
+    const int lane = threadIdx.x % 32;
+    if (lane % 8 == 0)
+        active[threadIdx.x / 8] = (live >> lane) & 0xffu;
+    if (!live) return;
 
     #pragma unroll
     for (int mask = 0; mask < 16; mask++) {
@@ -32,18 +42,21 @@ extern "C" __global__ void evaluate_bitsets(const BitsetJob* jobs, const BitsetH
     // table and participate in both barriers before reusing its storage.
     const int h = blockIdx.x * blockDim.x + threadIdx.x;
     const auto hand = hands[job.first_hand + (h < job.hands ? h : 0)];
+    __shared__ unsigned active[16];
     __shared__ float sums[128 * 16];
     float mass = 0;
     float profit = 0;
 
     for (int tile = 0; tile < job.opponents; tile += 512) {
         if (threadIdx.x < 128)
-            subset_sums(sums + threadIdx.x * 16, reaches + job.reach, tile + threadIdx.x * 4,
-                        job.opponents);
+            subset_sums(active, sums + threadIdx.x * 16, reaches + job.reach,
+                        tile + threadIdx.x * 4, job.opponents);
         __syncthreads();
 
         if (h < job.hands) {
             for (int base = tile; base < min(job.opponents, tile + 512); base += 32) {
+                if (!active[(base - tile) / 32]) continue;
+
                 unsigned valid = ~0u;
                 #pragma unroll
                 for (int k = 0; k < 6; k++)

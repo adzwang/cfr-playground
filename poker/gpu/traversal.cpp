@@ -260,12 +260,12 @@ struct GpuTraversal::Impl {
     Table<Job> jobs[2];
     std::vector<BlockerBatch> batches[2];
     size_t showdowns[2], pairs[2]{};
-    Buffer<float> regrets, sums, policy;
+    Buffer<float> regrets, sums;
     std::unique_ptr<Buffer<float>> reach, values, prefix;
 
     Impl(std::span<const Node> nodes, const Deals& deals, const Runouts* cards, size_t cells,
          SolveStats& stats)
-        : stats(stats), regrets(index(cells)), sums(cells), policy(cells) {
+        : stats(stats), regrets(index(cells)), sums(cells) {
         Schedule schedule(nodes, boards, deals, cards);
         levels.resize(schedule.levels.size());
         links.upload(schedule.links);
@@ -310,8 +310,8 @@ struct GpuTraversal::Impl {
         reach = std::make_unique<Buffer<float>>(schedule.reaches);
         values = std::make_unique<Buffer<float>>(std::ranges::max(schedule.values));
         if (prefixes) prefix = std::make_unique<Buffer<float>>(prefixes);
-        stats.gpu_bytes = bytes + regrets.bytes + sums.bytes + policy.bytes + reach->bytes +
-                          values->bytes + (prefix ? prefix->bytes : 0);
+        stats.gpu_bytes = bytes + regrets.bytes + sums.bytes + reach->bytes + values->bytes +
+                          (prefix ? prefix->bytes : 0);
 
         regrets.clear();
         sums.clear();
@@ -321,8 +321,7 @@ struct GpuTraversal::Impl {
     void pass(int hero, float positive, float negative, float weight, int clamp) {
         const CUdeviceptr maps = parents.count ? parents.at() : 0;
         for (const auto& level : levels) {
-            level.decisions.run_rows(descend, level.width, regrets.address, policy.address,
-                                     reach->address, maps);
+            level.decisions.run_rows(descend, level.width, regrets.address, reach->address, maps);
             level.deals.run_rows(deal, level.deal_width, reach->address, maps);
         }
 
@@ -336,9 +335,9 @@ struct GpuTraversal::Impl {
             if (rows.count)
                 gpu::launch(average, index(rows.count), rows.at(), index(rows.count), links.at(),
                             values->address);
-            it->decisions.run_rows(ascend, it->width, hero, reach->address, policy.address,
-                                   values->address, regrets.address, sums.address, positive,
-                                   negative, weight, clamp, maps);
+            it->decisions.run_rows(ascend, it->width, hero, reach->address, values->address,
+                                   regrets.address, sums.address, positive, negative, weight, clamp,
+                                   maps);
         }
     }
 

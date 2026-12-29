@@ -1,41 +1,59 @@
+// Propagate reaches down the betting tree and update values, regrets and averages on return.
+
 __device__ float input_reach(ReachRow row, int hand, const float* reach, const unsigned* parents) {
     if (row.parent_map >= 0)
         hand = parents[row.parent_map + hand];
     return reach[row.first + hand];
 }
 
+__device__ float positive_total(const Decision& node, const float* regrets, int hand) {
+    const int width = node.hands[node.actor];
+    float total = 0;
+    for (int a = 0; a < node.actions; a++)
+        total += fmaxf(0.f, regrets[node.policy + a * width + hand]);
+    return total;
+}
+
+__device__ float action_probability(float regret, float total, int actions) {
+    return total > 0 ? fmaxf(0.f, regret) / total : 1.f / actions;
+}
+
 extern "C" __global__ void descend(const Decision* decisions, const float* regrets,
-                                    float* policy, float* reach, const unsigned* parents) {
+                                    float* reach, const unsigned* parents) {
     const Decision& node = decisions[blockIdx.y];
     const int width = node.hands[node.actor];
     for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < width; h += blockDim.x * gridDim.x) {
         const float input = input_reach(node.reach, h, reach, parents);
-        float total = 0;
-        for (int a = 0; a < node.actions; a++)
-            total += fmaxf(0.f, regrets[node.policy + a * width + h]);
+        const float total = positive_total(node, regrets, h);
 
         for (int a = 0; a < node.actions; a++) {
             const int i = a * width + h;
-            const float positive = fmaxf(0.f, regrets[node.policy + i]);
-            const float prob = total > 0 ? positive / total : 1.f / node.actions;
-            policy[node.policy + i] = prob;
+            const float prob = action_probability(regrets[node.policy + i], total, node.actions);
             reach[node.next_reach + i] = input * prob;
         }
     }
 }
 
 extern "C" __global__ void ascend(const Decision* decisions, int hero, const float* reach,
-                                   const float* policy, float* values, float* regrets, float* sums,
+                                   float* values, float* regrets, float* sums,
                                    float positive, float negative, float weight, int clamp,
                                    const unsigned* parents) {
     const Decision& node = decisions[blockIdx.y];
     const int width = node.hands[hero];
     for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < width; h += blockDim.x * gridDim.x) {
+        // This thread owns every action for this hand. Its regrets still
+        // match the descent, so we can reconstruct the same probabilities.
+        const float total = node.actor == hero ? positive_total(node, regrets, h) : 0;
         float value = 0;
         for (int a = 0; a < node.actions; a++) {
             const int i = a * width + h;
             const float child = values[node.children[hero] + i];
-            value += node.actor == hero ? policy[node.policy + i] * child : child;
+            if (node.actor == hero) {
+                const float prob = action_probability(regrets[node.policy + i], total, node.actions);
+                value += prob * child;
+            } else {
+                value += child;
+            }
         }
         values[node.values[hero] + h] = value;
         if (node.actor != hero) continue;
@@ -48,7 +66,7 @@ extern "C" __global__ void ascend(const Decision* decisions, int hero, const flo
             const float discounted = old * (old > 0 ? positive : negative);
             const float regret = discounted + values[node.children[hero] + i] - value;
             regrets[index] = clamp ? fmaxf(regret, 0.f) : regret;
-            sums[index] += weight * input * policy[index];
+            sums[index] += weight * input * action_probability(old, total, node.actions);
         }
     }
 }

@@ -211,36 +211,56 @@ TEST(Gpu, BitsetsMatchPhysicalDealsAcrossTilesAndPartialWords) {
         const auto& own = board.hands[hero];
         const auto& other = board.hands[1 - hero];
         const size_t n = own.size();
+        auto check = [&](const std::vector<float>& weights) {
+            SolveStats stats;
+            gpu::Buffer<float> reach(weights), values(4 * n);
+            terminals.run(hero, reach.address, values.address, stats);
+            const auto result = values.download();
+            EXPECT_EQ(stats.gpu_pairs, 1u);
+            EXPECT_EQ(stats.gpu_bitsets, 3u);
+            EXPECT_EQ(stats.gpu_scans, 0u);
+
+            size_t ties = 0;
+            for (size_t i = 0; i < n; i++) {
+                double mass = 0, profit = 0, shifted = 0;
+                for (size_t j = 0; j < other.size(); j++) {
+                    if (own[i].mask() & other[j].mask()) continue;
+                    const int sign = (own[i].rank > other[j].rank) - (own[i].rank < other[j].rank);
+                    ties += sign == 0;
+                    mass += weights[j];
+                    profit += weights[j] * sign;
+                    shifted += weights[j + 1] * sign;
+                }
+                ASSERT_EQ(result[i], -50 * mass) << i;
+                ASSERT_EQ(result[n + i], 150 * profit) << i;
+                ASSERT_EQ(result[2 * n + i], 50 * mass) << i;
+                ASSERT_EQ(result[3 * n + i], 100 * shifted) << i;
+            }
+            EXPECT_GT(ties, 0u);
+        };
+
         // Binary fractions keep every weighted sum exact in FP32.
         std::vector<float> weights(other.size() + 1);
         for (size_t j = 0; j < weights.size(); j++)
             weights[j] = (j * 7 % 17) / 16.0f;
+        check(weights);
 
-        SolveStats stats;
-        gpu::Buffer<float> reach(weights), values(4 * n);
-        terminals.run(hero, reach.address, values.address, stats);
-        const auto result = values.download();
-        EXPECT_EQ(stats.gpu_pairs, 1u);
-        EXPECT_EQ(stats.gpu_bitsets, 3u);
-        EXPECT_EQ(stats.gpu_scans, 0u);
+        // Exercise empty tiles and a single live hand in the partial word.
+        std::ranges::fill(weights, 0.f);
+        check(weights);
+        weights[other.size() - 1] = 0x1p-32f;
+        check(weights);
 
-        size_t ties = 0;
-        for (size_t i = 0; i < n; i++) {
-            double mass = 0, profit = 0, shifted = 0;
-            for (size_t j = 0; j < other.size(); j++) {
-                if (own[i].mask() & other[j].mask()) continue;
-                const int sign = (own[i].rank > other[j].rank) - (own[i].rank < other[j].rank);
-                ties += sign == 0;
-                mass += weights[j];
-                profit += weights[j] * sign;
-                shifted += weights[j + 1] * sign;
-            }
-            ASSERT_EQ(result[i], -50 * mass) << i;
-            ASSERT_EQ(result[n + i], 150 * profit) << i;
-            ASSERT_EQ(result[2 * n + i], 50 * mass) << i;
-            ASSERT_EQ(result[3 * n + i], 100 * shifted) << i;
-        }
-        EXPECT_GT(ties, 0u);
+        // Straddle word, warp and tile boundaries with empty words in between.
+        weights[other.size() - 1] = 0.25f;
+        for (int j : {31, 32, 127, 128, 511, 512})
+            weights[j] = 0.5f;
+        check(weights);
+
+        // The last tile must ignore any shared sums left by the first.
+        std::fill_n(weights.begin(), 512, 1.f);
+        std::fill(weights.begin() + 512, weights.end(), 0.f);
+        check(weights);
     }
 }
 

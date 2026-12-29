@@ -93,6 +93,12 @@ With `--stats`, `gpu_bytes` counts explicit device buffers for full traversal.
 The benchmark rotates the three modes and reports process wall time including
 startup and a separate iteration time including evaluation checkpoints.
 
+The GPU keeps two FP32 numbers per hand and action at each decision, the
+cumulative regret and the average strategy sum. On the way back up the
+tree it recomputes action probabilities from that hand's unchanged regrets
+before updating them. This saves four bytes per entry at the cost of
+repeating regret matching.
+
 In full traversal, each player's first river decision reads that hand's
 turn reach directly. For example, IP uses the same hand mapping after
 OOP checks or bets. The turn betting history determines the reach row.
@@ -121,6 +127,9 @@ players before training. A card bitset marks every opponent hand containing
 that card. Combining the six bitsets for a hero hand identifies the blocked
 opponents. The GPU sums the remaining opponents' actual reach weights,
 including fractional weights, and can still evaluate a fold and call together.
+For each group of 32 opponents, the GPU checks whether any reach weight
+is nonzero. If all 32 are zero, every hero hand can skip that group.
+This test uses the current action history and has no minimum weight cutoff.
 
 The [selector](gpu/bitsets.cpp) favours bitsets when the ranges share many
 card subsets. It keeps prefix scans if both ranges have fewer than 32 hands

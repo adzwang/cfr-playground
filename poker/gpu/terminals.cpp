@@ -4,6 +4,7 @@
 
 #include "../omaha_turn.hpp"
 #include "blockers.hpp"
+#include "kernels.hpp"
 #include "scan_layout.hpp"
 
 #include <algorithm>
@@ -118,10 +119,6 @@ struct TerminalPlan {
 
 using gpu::Buffer;
 using gpu::check;
-
-const char terminal_source[] =
-#include "poker/gpu/terminals.inc"
-    ;
 
 namespace {
 
@@ -263,8 +260,7 @@ struct TerminalBatch::Impl {
     };
 
     SolveStats& stats;
-    gpu::Context context;
-    gpu::Module module{terminal_source};
+    SolverKernels module;
     CUfunction scan = module.kernel("scan");
     CUfunction evaluate = module.kernel("evaluate");
     BoardPlans plans;

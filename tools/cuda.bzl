@@ -21,9 +21,16 @@ def _cuda_impl(ctx):
 load("@rules_cc//cc:defs.bzl", "cc_library")
 cc_library(
     name = "cuda",
-    hdrs = ["cuda.h", "nvrtc.h"],
+    hdrs = ["cuda.h"],
     includes = ["."],
-    linkopts = ["-L/usr/lib/wsl/lib", "-l:libcuda.so.1", "-L%s", "-Wl,-rpath,%s", "-l:%s"],
+    linkopts = ["-L/usr/lib/wsl/lib", "-l:libcuda.so.1"],
+    visibility = ["//visibility:public"],
+)
+cc_library(
+    name = "nvrtc",
+    hdrs = ["nvrtc.h"],
+    includes = ["."],
+    linkopts = ["-L%s", "-Wl,-rpath,%s", "-l:%s"],
     visibility = ["//visibility:public"],
 )
 """ % (directory, directory, name))

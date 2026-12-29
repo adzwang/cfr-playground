@@ -7,12 +7,24 @@ config_setting(
     define_values = {"poker_cuda": "true"},
 )
 
-# Embed the kernel so both bazel run and the standalone binary find it.
+# NVRTC runs on the build host without a GPU. Keep the tool out of CPU builds.
+cc_binary(
+    name = "compile_ptx",
+    srcs = [
+        "gpu/compile_ptx.cpp",
+        "gpu/compiler.hpp",
+    ],
+    tags = ["manual"],
+    deps = ["@local_cuda//:nvrtc"],
+)
+
 genrule(
     name = "terminal_source",
     srcs = ["gpu/layout.hpp", "gpu/terminals.cu", "gpu/traversal.cu"],
     outs = ["gpu/terminals.inc"],
-    cmd = """(echo 'R"cuda('; cat $(SRCS); echo ')cuda"') > $@""",
+    cmd = "cat $(SRCS) | $(execpath :compile_ptx) > $@",
+    tags = ["manual"],
+    tools = [":compile_ptx"],
 )
 
 cc_library(
@@ -41,6 +53,8 @@ cc_library(
         ":cuda_enabled": [
             "gpu/blockers.hpp",
             "gpu/device.hpp",
+            "gpu/kernels.cpp",
+            "gpu/kernels.hpp",
             "gpu/traversal.cpp",
             "gpu/traversal.hpp",
             "gpu/layout.hpp",
@@ -189,7 +203,10 @@ cc_test(
 
 cc_test(
     name = "gpu_test",
-    srcs = ["gpu/terminals_test.cpp"],
+    srcs = [
+        "gpu/kernels.hpp",
+        "gpu/terminals_test.cpp",
+    ],
     copts = COPTS,
     tags = ["manual", "requires-gpu"],
     target_compatible_with = select({
@@ -199,5 +216,6 @@ cc_test(
     deps = [
         ":solver",
         "@googletest//:gtest_main",
+        "@local_cuda//:cuda",
     ],
 )

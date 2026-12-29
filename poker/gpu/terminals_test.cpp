@@ -1,14 +1,55 @@
 // Compare CUDA fold and showdown vectors and multi-street training with the CPU Omaha solver.
 
 #include "terminals.hpp"
+#include "kernels.hpp"
 
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cmath>
+#include <future>
 #include <numeric>
 
 namespace {
 using namespace river;
+
+CUcontext current_context() {
+    CUcontext context = nullptr;
+    EXPECT_EQ(cuCtxGetCurrent(&context), CUDA_SUCCESS);
+    return context;
+}
+
+TEST(Gpu, SolverKernelsReuseTheWorkerContextAndRestoreTheCaller) {
+    ASSERT_EQ(cuInit(0), CUDA_SUCCESS);
+    const auto caller = current_context();
+    CUcontext first;
+    CUfunction scan;
+    {
+        plo::SolverKernels kernels;
+        first = current_context();
+        ASSERT_NE(first, nullptr);
+        scan = kernels.kernel("scan");
+        // Another worker owns an independent context. Its first use and
+        // teardown must not interfere with the active solve on this thread.
+        auto worker = std::async(std::launch::async, [first] {
+            const auto previous = current_context();
+            {
+                plo::SolverKernels second;
+                EXPECT_NE(current_context(), first);
+                EXPECT_NE(second.kernel("evaluate"), nullptr);
+            }
+            EXPECT_EQ(current_context(), previous);
+        });
+        worker.get();
+        EXPECT_EQ(current_context(), first);
+    }
+    EXPECT_EQ(current_context(), caller);
+    {
+        plo::SolverKernels kernels;
+        EXPECT_EQ(current_context(), first);
+        EXPECT_EQ(kernels.kernel("scan"), scan);
+    }
+    EXPECT_EQ(current_context(), caller);
+}
 
 std::generator<plo::Terminal> leaves(const std::vector<plo::Terminal>& cases) {
     for (const auto& leaf : cases)

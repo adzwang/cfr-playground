@@ -3,6 +3,7 @@
 #include "traversal.hpp"
 
 #include "blockers.hpp"
+#include "kernels.hpp"
 
 #include <deque>
 #include <limits>
@@ -189,8 +190,7 @@ struct DeviceLevel {
 
 struct GpuTraversal::Impl {
     SolveStats& stats;
-    gpu::Context context;
-    gpu::Module module{terminal_source};
+    SolverKernels module;
     CUfunction descend = module.kernel("descend");
     CUfunction ascend = module.kernel("ascend");
     CUfunction deal = module.kernel("deal");

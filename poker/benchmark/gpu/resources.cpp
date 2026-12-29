@@ -1,6 +1,6 @@
 // Query static resource limits for the same NVRTC kernels and block size used by the solver.
 
-#include "poker/gpu/device.hpp"
+#include "device.hpp"
 
 #include <cupti_profiler_target.h>
 
@@ -36,7 +36,7 @@ int main(int argc, char** argv) try {
     if (argc != 2) return 1;
     gpu::Context context;
     counter_access();
-    const gpu::Module module(argv[1], "");
+    const gpu::Module module(gpu::Module::read(argv[1], ""), gpu::portable_target());
     int threads, sms;
     gpu::check(
         cuDeviceGetAttribute(&threads, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR, 0));

@@ -1,5 +1,5 @@
 // Declare CUDA's keywords and built-ins so clangd can check .cu files. Only
-// compile_commands.json includes this. NVRTC provides its own when solving.
+// compile_commands.json includes this. NVRTC provides its own during the build.
 
 #pragma once
 

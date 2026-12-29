@@ -13,8 +13,6 @@
 
 namespace river::plo {
 
-extern const char terminal_source[];
-
 struct DevicePlan {
     Job job;
     size_t prefix_count;

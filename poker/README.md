@@ -56,6 +56,15 @@ The optional CUDA build uses the NVIDIA driver, CUDA headers and NVRTC on
 Linux or WSL. Set `CUDA_HOME` for a local toolkit or install the CUDA runtime
 and NVRTC Python packages. The regular CPU build has no CUDA dependency.
 
+Bazel uses NVRTC to compile the solver kernels to PTX and embeds the result
+in the executable. The standalone solver only needs the NVIDIA driver for
+GPU work. The driver can still compile PTX to native code on first load.
+Both GPU modes share one private context and loaded module per calling
+thread on device 0. Repeated calls to `solve()` on that thread reuse them.
+Each solve gets fresh game buffers and releases them before restoring
+the caller's CUDA context. The private context stays allocated until the
+thread exits. Each new CLI process still pays for context creation.
+
 ```sh
 bazel build --config=cuda //poker:river
 bazel-bin/poker/river --game=plo5 AcKd8c7h2c 'rundown&ds' 'rundown&ss' \

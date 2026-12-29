@@ -15,7 +15,7 @@ To repeat a single case, append `--cases plo6 --iterations 100 --repeat 3`.
 Choose a new output directory to keep earlier measurements. The profiler
 overwrites files of the same name. Use `--binary PATH` to select a CUDA
 binary built from the same source. Kernel resource checks compile the
-current checkout independently.
+current checkout independently with the same PTX target as the Bazel build.
 
 ## Reading the trace
 
@@ -32,7 +32,7 @@ record, the terminal batch counts and the size of the final download.
   queue space. Adding that row to GPU time would double count work.
 * `runs.csv` gives process and loop times without tracing and loop time with
   tracing. The loop includes the final best-response check. Whole-process time
-  also includes startup, compilation, setup, EV and teardown. The context
+  also includes startup, module loading, setup, EV and teardown. The context
   creation time is a traced driver measurement.
 * `scan_rows` and `evaluate_rows` count the jobs across all batches using
   the observed CUDA grid heights. The profiler checks these against
@@ -378,3 +378,49 @@ python3 -B "$compare" /tmp/river-before --iterations 500 --repeat 4 --target 0.0
 python3 -B "$compare" /tmp/river-before --iterations 400 --repeat 1 --target 0.001 --interval 50 \
     --cases turn4-deep-sizes turn4-deep-raises > /tmp/compact-menus.csv
 ```
+
+## Compiling CUDA kernels during the build
+
+The baseline at `45ae29e` compiled CUDA source inside each solve. The new
+build embeds PTX and reuses a private CUDA context and loaded module on
+each thread. On the RTX 3060 the main saving was in startup. The median
+training loop changed by less than 1% on the three deep turn cases.
+
+### Fresh command-line processes
+
+Medians in milliseconds from four alternating pairs. The driver used its
+normal cache. The timings include context creation and process shutdown.
+All builds reached 0.1% of pot at the 100-iteration checkpoint and matched
+the full-precision EV and exploitability summaries.
+
+| Case | Process before → after | Saved ms (%) | Loop before → after |
+|---|---:|---:|---:|
+| turn4-deep | 1,030.58 → 867.53 | 163.05 (15.8%) | 492.66 → 490.89 |
+| turn5-deep | 1,382.06 → 1,210.73 | 171.33 (12.4%) | 798.90 → 792.30 |
+| turn6-deep | 1,317.31 → 1,159.82 | 157.49 (12.0%) | 764.71 → 759.23 |
+
+The larger `turn4-weighted-deep` spot passed at 150 iterations in both
+builds. Across two alternating pairs, process time fell from 7,527.28 to
+7,304.25 ms, saving 223.03 ms (3.0%). Loop time changed by 0.6%.
+
+Save the CUDA binary from `45ae29e` as `/tmp/river-before` before rebuilding.
+
+```sh
+bazel build --config=cuda //poker:river
+python3 -B poker/benchmark/gpu/compare_traversal.py /tmp/river-before \
+    --cases turn4-deep turn5-deep turn6-deep --iterations 500 \
+    --target 0.001 --interval 50 --repeat 4 > /tmp/compiled.csv
+```
+
+### Repeated library calls
+
+Two processes per build each called `solve()` three times on the same
+thread with fresh game state. These are fixed 30-iteration measurements
+including the final CPU check. The second and third calls give four warm
+samples per build. The three-solve process figures include the first
+call and final teardown. No policy or game state was reused.
+
+| Case | Warm solve ms before → after | Saved ms (%) | Three-solve process ms before → after | Saved ms (%) |
+|---|---:|---:|---:|---:|
+| turn4-deep | 533.69 → 263.82 | 269.87 (50.6%) | 1,775.96 → 1,184.44 | 591.53 (33.3%) |
+| turn6-deep | 644.71 → 355.56 | 289.15 (44.8%) | 2,105.18 → 1,338.38 | 766.81 (36.4%) |

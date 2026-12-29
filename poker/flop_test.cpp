@@ -33,6 +33,7 @@ TEST(Flop, EachDealHasTwoOrderedDrawsWithoutReplacement) {
         EXPECT_EQ(result.stats.legal_turns, turns);
         EXPECT_EQ(result.stats.legal_rivers, turns * (turns - 1));
         EXPECT_EQ(result.stats.river_representatives, result.stats.legal_rivers);
+        EXPECT_EQ(result.stats.all_in_bytes, (1 + turns) * sizeof(std::int16_t));
         // Only a check-through leaves another street. Each betting round
         // contains four two-action decisions for the single possible deal.
         EXPECT_EQ(result.stats.training_cells, 8 * (1 + turns + turns * (turns - 1)));
@@ -46,6 +47,35 @@ TEST(Flop, EachDealHasTwoOrderedDrawsWithoutReplacement) {
             expected = 0.5 * 150 + 0.25 * 100 + 0.25 * expected;
 
         EXPECT_NEAR(result.oop_ev, expected, 1e-9);
+    }
+}
+
+TEST(Flop, CachedAllInsMatchEveryRunoutWithWeightedOverlappingRanges) {
+    for (const auto game : {Game::PLO4, Game::PLO5, Game::PLO6}) {
+        auto spot = example(game);
+        spot.board = "Qc7s8c";
+        const size_t length = 2 * plo::hole_count(game);
+        auto hand = [length](std::string cards) { return cards.substr(0, length); };
+        // The second OOP hand blocks the first IP hand. Several pairs
+        // share ranks and can tie. The two ranges have different widths.
+        spot.ranges = {
+            hand("AsKsAd5d4cKc") + ":0.25," + hand("AcKdJhTs4s3s"),
+            hand("AcKdQsQh4d3c") + "," + hand("AhKhAc5c9d2s") + ":0.3," + hand("QhJcTc9c8h6h")};
+        SolveConfig config{.max_iterations = 4, .collect_strategies = false};
+        const auto cached = solve(spot, config);
+        ASSERT_GT(cached.stats.all_in_bytes, 0u);
+        config.estimate_only = true;
+        EXPECT_EQ(solve(spot, config).stats.estimated_bytes, cached.stats.estimated_bytes);
+
+        config.estimate_only = false;
+        config.all_in_cache = false;
+        const auto full = solve(spot, config);
+        EXPECT_EQ(full.stats.all_in_bytes, 0u);
+        EXPECT_EQ(full.stats.estimated_bytes + cached.stats.all_in_bytes,
+                  cached.stats.estimated_bytes);
+        EXPECT_EQ(full.stats.training_cells, cached.stats.training_cells);
+        EXPECT_NEAR(cached.oop_ev, full.oop_ev, 1e-9);
+        EXPECT_NEAR(cached.exploitability, full.exploitability, 1e-9);
     }
 }
 
@@ -88,6 +118,7 @@ TEST(Flop, NestedSuitGroupingMatchesUngroupedSolve) {
     config.suit_isomorphism = true;
     config.threads = 3;
     const auto grouped = solve(spot, config);
+    EXPECT_EQ(grouped.stats.all_in_bytes, 0u);
 
     EXPECT_EQ(grouped.stats.legal_turns, baseline.stats.legal_turns);
     EXPECT_EQ(grouped.stats.legal_rivers, baseline.stats.legal_rivers);

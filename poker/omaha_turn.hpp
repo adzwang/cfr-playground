@@ -6,6 +6,27 @@
 
 namespace river::plo {
 
+// One signed count per physical OOP/IP pair, in parent hand order.
+// A blocked pair and a pair that always ties both contribute zero.
+struct AllInEquity {
+    std::vector<std::int16_t> outcomes;
+    int runouts = 0;
+
+    template <typename Real>
+    void evaluate(int player, std::span<const Real> reach, double stake,
+                  std::span<Real> values) const {
+        const double scale = (player == 0 ? stake : -stake) / runouts;
+        for (size_t i = 0; i < values.size(); i++) {
+            double sum = 0;
+            for (size_t j = 0; j < reach.size(); j++) {
+                const auto pair = player == 0 ? i * reach.size() + j : j * values.size() + i;
+                sum += outcomes[pair] * double(reach[j]);
+            }
+            values[i] = static_cast<Real>(scale * sum);
+        }
+    }
+};
+
 // Each level deals one public card. Betting histories share this card tree,
 // while their strategy and regret rows remain independent.
 class Runouts {
@@ -44,8 +65,11 @@ public:
 
     std::vector<Branch> branches;
     size_t legal_cards = 0;
+    AllInEquity all_in;
 
     Runouts(const Spot& spot, const Deals& parent, const SolveConfig& config);
+    size_t all_in_bytes(const Deals& parent, const SolveConfig& config) const;
+    void build_all_in(const Deals& parent);
 
     template <typename Real>
     void gather(const Branch& branch, int player, std::span<const Real> parent_reach,
@@ -73,6 +97,7 @@ public:
     }
 
 private:
+    int cards_per_deal;
     struct RiverRanks;
 
     Runouts(Game game, const std::string& board, const Deals& parent, bool export_hands,

@@ -116,6 +116,7 @@ struct SolveConfig {
     bool gpu_traversal = false;    // Keep the exact Omaha training passes on the GPU.
     bool gpu_direct_masks = true;  // Small ungrouped Omaha ranges only.
     bool gpu_screening = true;     // Screen target checks during GPU traversal without a callback.
+    bool all_in_cache = true;      // Exact flop/turn all-ins on small ungrouped Omaha ranges.
     bool estimate_only = false;    // Return sizing stats without allocating CFR arrays or training.
 };
 
@@ -136,6 +137,8 @@ struct SolveStats {
     size_t gpu_pairs = 0;           // Fold and showdown outputs evaluated in one pass
     size_t gpu_folds = 0;
     size_t gpu_showdowns = 0;
+    size_t gpu_all_ins = 0;        // Called all-ins evaluated directly, including GPU screening
+    size_t all_in_bytes = 0;       // Signed outcome tables shared across betting histories
     double iteration_seconds = 0;  // Training loop including best-response checkpoints
     std::string canonical_board;   // Canonical board for river-only Omaha solves
     size_t legal_turns = 0;

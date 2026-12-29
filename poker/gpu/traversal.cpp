@@ -70,6 +70,9 @@ struct Schedule {
     std::vector<ChanceLink> links;
     std::vector<unsigned> parents;
     std::unordered_map<const Runouts::Branch*, Pair> parent_offsets;
+    std::unordered_map<const Runouts*, int> all_in_offsets;
+    std::vector<short> outcomes;
+    std::vector<AllInJob> all_ins;
     std::array<Leaves, 2> leaves;
     int reaches = 0;
     Pair values{};
@@ -105,6 +108,31 @@ struct Schedule {
         return entry->second;
     }
 
+    void all_in(const Runouts& cards, const Deals& board, Reaches reach, Pair value, double stake) {
+        const auto& table = cards.all_in;
+        const int oop = index(board.initial[0].size());
+        const int ip = index(board.initial[1].size());
+        const auto [offset, added] = all_in_offsets.try_emplace(&cards, index(outcomes.size()));
+        if (added) {
+            // Index each copy by opponent first, hero second. Reverse the
+            // sign for IP so both passes use the same kernel.
+            const int start = offset->second;
+            outcomes.resize(index(outcomes.size() + 2 * table.outcomes.size()));
+            for (int i = 0; i < oop; i++) {
+                for (int j = 0; j < ip; j++) {
+                    const short wins = table.outcomes[i * ip + j];
+                    outcomes[start + j * oop + i] = wins;
+                    outcomes[start + oop * ip + i * ip + j] = -wins;
+                }
+            }
+        }
+        all_ins.push_back({{oop, ip},
+                           {reach[0].first, reach[1].first},
+                           {value[0], value[1]},
+                           offset->second,
+                           float(stake / table.runouts)});
+    }
+
     void visit(const Node& node, const Deals& board, const Runouts* cards,
                const Runouts::Branch* branch, size_t depth, Reaches reach, Pair value) {
         if (node.kind != Kind::Decision && (reach[0].parent_map >= 0 || reach[1].parent_map >= 0))
@@ -120,6 +148,11 @@ struct Schedule {
                 else
                     leaves[p].append(boards.get(&board, p), opponent, value[p], showdown, payoff);
             }
+            return;
+        }
+
+        if (node.kind == Kind::Chance && node.payoff > 0 && !cards->all_in.outcomes.empty()) {
+            all_in(*cards, board, reach, value, node.payoff);
             return;
         }
 
@@ -182,7 +215,7 @@ struct Schedule {
         }
 
         for (const auto& card : cards.branches) {
-            // Turn all-ins go straight to a blocker scan. Flop deals can
+            // Uncached turn all-ins go straight to a blocker scan. Flop deals can
             // lead to another chance node. Gather contiguous rows for both.
             const bool fuse = !card.next && child.kind == Kind::Decision;
             const Pair maps = parent_maps(card);
@@ -265,12 +298,15 @@ struct GpuTraversal::Impl {
     CUfunction mark_live_rows = module.kernel("mark_live_rows");
     CUfunction scan = module.kernel("scan");
     CUfunction evaluate = module.kernel("evaluate");
+    CUfunction evaluate_all_in = module.kernel("evaluate_all_in");
 
     BoardPlans boards;
     std::optional<BitsetTerminals> bitsets;
     std::vector<DeviceLevel> levels;
     Table<ChanceLink> links;
     Table<unsigned> parents;
+    Table<AllInJob> all_ins;
+    Table<short> outcomes;
     Table<Job> jobs[2];
     std::vector<BlockerBatch> batches[2];
     size_t showdowns[2], pairs[2]{};
@@ -287,7 +323,10 @@ struct GpuTraversal::Impl {
         levels.resize(schedule.levels.size());
         links.upload(schedule.links);
         parents.upload(schedule.parents);
+        all_ins.upload(schedule.all_ins);
+        outcomes.upload(schedule.outcomes);
         size_t bytes = boards.bytes() + links.bytes() + parents.bytes();
+        bytes += all_ins.bytes() + outcomes.bytes();
         for (size_t i = 0; i < levels.size(); i++) {
             auto& level = levels[i];
             const auto& host = schedule.levels[i];
@@ -352,6 +391,14 @@ struct GpuTraversal::Impl {
 
     // Training and best response differ only in how they combine decisions.
     void backward(int hero, auto combine) {
+        if (all_ins.count) {
+            gpu::launch_packed<row_block_size, decision_lanes>(
+                evaluate_all_in, index(all_ins.count), all_ins.at(), hero, outcomes.at(),
+                reach->address, values->address);
+            stats.gpu_all_ins += all_ins.count;
+            stats.gpu_batches++;
+        }
+
         if (bitsets)
             bitsets->run(hero, reach->address, values->address, stats);
         else

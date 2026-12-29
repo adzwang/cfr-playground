@@ -118,9 +118,10 @@ void print_result(const river::Spot& spot, const river::SolveConfig& config,
                   << " iteration_seconds=" << info.iteration_seconds;
         if (config.algorithm == river::Algorithm::DCFR)
             std::cerr << " gamma=" << config.averaging_exponent;
-        std::cerr << " cpu_checks=" << info.cpu_checks;
+        std::cerr << " cpu_checks=" << info.cpu_checks << " all_in_bytes=" << info.all_in_bytes;
         if (config.gpu_traversal)
             std::cerr << " gpu_bytes=" << info.gpu_bytes << " gpu_checks=" << info.gpu_checks
+                      << " gpu_all_ins=" << info.gpu_all_ins
                       << " gpu_plan_reused=" << info.gpu_plan_reused
                       << " gpu_direct_masks=" << info.gpu_direct_masks
                       << " gpu_rank_groups=" << info.gpu_rank_groups;
@@ -225,6 +226,7 @@ int main(int argc, char** argv) try {
                    "--gpu-terminals (CUDA build, Omaha FP32, one CPU worker)\n"
                    "--gpu-traversal (CUDA build, exact Omaha FP32, CPU threads for evaluation)\n"
                    "--no-direct-masks (retain the previous blocker method for small ranges)\n"
+                   "--no-all-in-cache (deal every remaining card after a called jam)\n"
                    "--no-gpu-screening (check every checkpoint on CPU, as with --progress)\n"
                    "--algorithm=dcfr|cfr+|cfr (default dcfr) --delay=0\n"
                    "--gamma=6 (DCFR averaging exponent, use 2 for quadratic weights)\n"
@@ -247,6 +249,8 @@ int main(int argc, char** argv) try {
         } else if (arg == "--gpu-traversal") {
             config.gpu_traversal = true;
             config.fp32 = true;
+        } else if (arg == "--no-all-in-cache") {
+            config.all_in_cache = false;
         } else if (arg == "--no-direct-masks") {
             config.gpu_direct_masks = false;
         } else if (arg == "--no-gpu-screening") {

@@ -62,7 +62,9 @@ def trace_summary(path, stats, sms):
         if kind == "kernel":
             if name not in KERNELS:
                 raise ValueError(f"Unclassified CUDA kernel {name}")
-            if name == "evaluate_direct":
+            if name == "evaluate_all_in":
+                extra["all_in_capacity"] += int(row["grid_x"]) * 8
+            elif name == "evaluate_direct":
                 # Four warps per block, with at most three unused rows at the end.
                 extra["direct_capacity"] += int(row["grid_x"]) * 4
             elif name == "evaluate_rank_words":
@@ -94,9 +96,12 @@ def trace_summary(path, stats, sms):
     if not kernels or launches != kernels or len(kernels) != len(starts):
         raise ValueError("Missing or unmatched CUPTI kernel records")
     batches = (calls["scan"] + calls["evaluate_bitsets"] + calls["evaluate_rank_words"]
-               + calls["evaluate_direct"])
+               + calls["evaluate_direct"] + calls["evaluate_all_in"])
     if batches != int(stats["gpu_batches"]) or calls["scan"] != calls["evaluate"]:
         raise ValueError("Incorrect number of terminal batches")
+    unused = extra["all_in_capacity"] - int(stats.get("gpu_all_ins", 0))
+    if not 0 <= unused <= 7 * calls["evaluate_all_in"]:
+        raise ValueError("All-in count disagrees with the packed launch dimensions")
     leaves = int(stats["gpu_folds"]) + int(stats["gpu_showdowns"])
     pairs = int(stats.get("gpu_pairs", 0))
     if calls["evaluate_direct"]:
@@ -153,7 +158,7 @@ def profile(args, tmp, env):
                           "upload_bytes", "download_bytes", "gpu_bytes", "gap_chips",
                           "launches", "small_launches", "small_kernel_ms", "context_ms",
                           "gap_pct", "trace_overhead_pct", "scan_rows", "evaluate_rows", "gpu_pairs",
-                          "bitset_rows", "gamma", "gpu_checks", "cpu_checks"])
+                          "bitset_rows", "gamma", "gpu_checks", "cpu_checks", "gpu_all_ins"])
         detail.writerow(["case", "trial", "operation", "calls", "total_ms", "mean_us"])
         for case in args.cases:
             cmd = [binary, *arguments(case, args.iterations), "--gpu-traversal",
@@ -196,7 +201,8 @@ def profile(args, tmp, env):
                                          float(baseline["iteration_seconds"]) - 1),
                                   extra["scan_rows"], extra["evaluate_rows"], stats.get("gpu_pairs", 0),
                                   extra["evaluate_bitsets_rows"], stats.get("gamma", 2),
-                                  stats.get("gpu_checks", 0), stats.get("cpu_checks", 1)])
+                                  stats.get("gpu_checks", 0), stats.get("cpu_checks", 1),
+                                  stats.get("gpu_all_ins", 0)])
                 for op, ns in times.items():
                     detail.writerow([case, trial, op, counts[op], ns / 1e6, ns / counts[op] / 1e3])
                 samples.append({k: 100 * times[k] / gpu for k in KERNELS})
@@ -209,7 +215,7 @@ def profile(args, tmp, env):
 
 
 KERNELS = ["mark_live_rows", "scan", "evaluate", "evaluate_bitsets", "evaluate_rank_words",
-           "evaluate_direct", "descend", "ascend", "deal", "average", "respond",
+           "evaluate_direct", "evaluate_all_in", "descend", "ascend", "deal", "average", "respond",
            "descend_packed", "ascend_packed", "deal_packed", "respond_packed"]
 
 if __name__ == "__main__":

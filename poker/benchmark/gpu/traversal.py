@@ -57,8 +57,9 @@ def main():
                 gap = float(re.search(r"exploitability (\S+)", result.stdout)[1])
                 ev = float(re.search(r"OOP EV (\S+)", result.stdout)[1])
                 # Only prefix scans use the same FP32 summation order
-                # in both CUDA modes. Compare bitsets by time to target.
-                if mode != "cpu" and not int(stats.get("gpu_bitsets", 0)):
+                # in both CUDA modes. Compare other methods by time to target.
+                if (mode != "cpu" and not int(stats.get("gpu_bitsets", 0))
+                        and not int(stats.get("gpu_all_ins", 0))):
                     if prefix_result is not None and prefix_result != (count, gap, ev):
                         raise ValueError(f"CUDA modes disagree on {case}")
                     prefix_result = (count, gap, ev)

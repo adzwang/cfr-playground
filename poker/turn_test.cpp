@@ -1,6 +1,7 @@
 // Test Omaha turn actions, river probabilities, sampling, precision and parallel traversal.
 
 #include "omaha.hpp"
+#include "omaha_turn.hpp"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -47,6 +48,46 @@ TEST(Turn, EachDealHasItsOwnRemainingDeck) {
             EXPECT_FALSE(spot.ranges[1].contains(card));
         }
     }
+}
+
+TEST(Turn, CachedValuesMatchRiverTraversalForEachHandAndBothSeats) {
+    const Spot spot{"AcKd8c7h", {"AKQJ&ds", "QJT9&ds"}, 100, 400, {50, 100}, {3}, Game::PLO4};
+    const plo::Deals parent(spot);
+    plo::Runouts cards(spot, parent, {});
+    cards.build_all_in(parent);
+
+    for (int hero : {0, 1}) {
+        auto reach = parent.initial[1 - hero];
+        for (size_t i = 0; i < reach.size(); i++)
+            reach[i] = (i % 7) / 7.0;
+
+        std::vector<double> cached(parent.initial[hero].size());
+        std::vector<double> expected(cached.size());
+        cards.all_in.evaluate<double>(hero, reach, 450, cached);
+
+        plo::Deals::Scratch scratch;
+        plo::Runouts::Workspace work;
+        for (const auto& river : cards.branches) {
+            cards.gather<double>(river, 1 - hero, reach, work);
+            work.values.resize(river.parent[hero].size());
+            river.deals.showdown(Player(hero), work.reach[1 - hero], 450, work.values, scratch);
+            cards.scatter<double>(river, hero, work.values, expected, false);
+        }
+        for (size_t i = 0; i < cached.size(); i++)
+            EXPECT_NEAR(cached[i], expected[i], 1e-10) << hero << " hand " << i;
+    }
+}
+
+TEST(Turn, WideRangesSkipQuadraticAllInTables) {
+    const Spot spot{"AcKc8c7c", {"AKQJ9&ds", "QJT98&ds"}, 100, 400, {100}, {}, Game::PLO5};
+    SolveConfig config{.max_iterations = 1, .collect_strategies = false};
+    const auto result = solve(spot, config);
+    ASSERT_GT(result.stats.hands[0], 128u);
+    EXPECT_EQ(result.stats.all_in_bytes, 0u);
+    config.all_in_cache = false;
+    const auto full = solve(spot, config);
+    EXPECT_EQ(result.oop_ev, full.oop_ev);
+    EXPECT_EQ(result.exploitability, full.exploitability);
 }
 
 TEST(Turn, StandardOpeningsAndRepeatedRaisesForEitherSeat) {
@@ -180,6 +221,7 @@ TEST(Turn, SeededSamplingAndExactReportsDoNotDependOnWorkers) {
     config.seed = 77;
     config.max_iterations = 80;
     const auto serial = solve(spot, config);
+    EXPECT_EQ(serial.stats.all_in_bytes, 0u);
 
     config.threads = 2;
     config.on_progress = [](const Progress&) {};

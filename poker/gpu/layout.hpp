@@ -107,6 +107,16 @@ struct BitsetJob {
     float fold_payoff;
 };
 
+// One called jam. Both players share the board's outcome tables across
+// betting histories, but each history supplies its own reach and value rows.
+struct AllInJob {
+    int hands[2];
+    int reach[2];
+    int values[2];
+    int outcomes;
+    float scale;
+};
+
 // The first river decision for each seat reads a turn row through a
 // river-to-turn hand map. All other decision inputs are contiguous.
 struct ReachRow {

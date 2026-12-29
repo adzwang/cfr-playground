@@ -35,7 +35,8 @@ struct Node {
 struct ExecutionNode {
     size_t first_child = 0;
     size_t actions = 0;
-    // Decisions address a row of the training arrays. Only terminals pay out.
+    // Decisions address training rows. Chance nodes store zero unless the
+    // remaining cards lead straight to showdown, in which case they store its stake.
     union {
         size_t offset = 0;
         double payoff;

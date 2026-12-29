@@ -96,7 +96,7 @@ Runouts::Runouts(Game game, const std::string& board, const Deals& source, bool 
     if (board.size() == 6) flop.emplace(board, source.hands);
 
     std::array<std::vector<double>, 2> chance_weight;
-    const int denominator = deck_size - static_cast<int>(board.size() / 2) - 2 * hole_count(game);
+    cards_per_deal = deck_size - static_cast<int>(board.size() / 2) - 2 * hole_count(game);
     std::array<std::unordered_map<std::uint64_t, unsigned>, 2> indices;
 
     for (int p : {0, 1}) {
@@ -112,7 +112,7 @@ Runouts::Runouts(Game game, const std::string& board, const Deals& source, bool 
         // Each disjoint private deal has exactly denominator possible next cards.
         // Average equivalent hero hands back into their single parent row.
         for (auto& size : chance_weight[p])
-            size = 1.0 / (denominator * size);
+            size = 1.0 / (cards_per_deal * size);
     }
 
     auto seen = Board(board).used;
@@ -190,6 +190,57 @@ Runouts::Runouts(Game game, const std::string& board, const Deals& source, bool 
     }
 
     if (branches.empty()) throw std::invalid_argument("No legal public cards");
+}
+
+size_t Runouts::all_in_bytes(const Deals& parent, const SolveConfig& config) const {
+    // Bound both the quadratic setup work and the size of each dot product.
+    // The streamed terminal backend needs the original sequence of leaves.
+    constexpr size_t max_hands = 128;
+    const auto& hands = parent.initial;
+    if (!config.all_in_cache || config.sample_rivers || config.suit_isomorphism ||
+        config.gpu_terminals || hands[0].size() > max_hands || hands[1].size() > max_hands)
+        return 0;
+
+    size_t pairs = hands[0].size() * hands[1].size();
+    for (const auto& turn : branches) {
+        if (turn.next) pairs += turn.parent[0].size() * turn.parent[1].size();
+    }
+    return pairs * sizeof(std::int16_t);
+}
+
+void Runouts::build_all_in(const Deals& parent) {
+    // Count ordered draws. Every disjoint pair has the same number of
+    // legal draws, even when the public tree contains more possible cards.
+    static_assert(max_turns * max_rivers <= std::numeric_limits<std::int16_t>::max());
+    const size_t width = parent.initial[1].size();
+    all_in.outcomes.assign(parent.initial[0].size() * width, 0);
+    all_in.runouts = cards_per_deal;
+    if (branches.front().next) all_in.runouts *= cards_per_deal - 1;
+
+    for (auto& card : branches) {
+        const auto& [oop, ip] = card.parent;
+        if (card.next) {
+            // Reuse the turn table for both turn jams and the flop sum.
+            card.next->build_all_in(card.deals);
+            const auto& turn = card.next->all_in.outcomes;
+            for (size_t i = 0; i < oop.size(); i++)
+                for (size_t j = 0; j < ip.size(); j++)
+                    all_in.outcomes[oop[i] * width + ip[j]] += turn[i * ip.size() + j];
+            continue;
+        }
+
+        // The river rows already have masks and ranks. The parent maps undo
+        // both the rank sort and the removal of hands containing this card.
+        const auto& left = card.deals.blockers[0].rows;
+        const auto& right = card.deals.blockers[1].rows;
+        for (size_t i = 0; i < oop.size(); i++) {
+            for (size_t j = 0; j < ip.size(); j++) {
+                if (left[i].mask & right[j].mask) continue;
+                const int sign = (left[i].rank > right[j].rank) - (left[i].rank < right[j].rank);
+                all_in.outcomes[oop[i] * width + ip[j]] += sign;
+            }
+        }
+    }
 }
 
 }  // namespace river::plo

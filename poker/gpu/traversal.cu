@@ -35,6 +35,27 @@ __device__ RowThreads packed_row() {
     return {row, int(threadIdx.x % decision_lanes), decision_lanes};
 }
 
+// Both orientations store adjacent hero hands together. Each lane reads
+// one signed win count and the group shares the opponent's reach weight.
+extern "C" __global__ void evaluate_all_in(unsigned count, const AllInJob* jobs, int hero,
+                                           const short* outcomes, const float* reach,
+                                           float* values) {
+    const auto threads = packed_row();
+    if (threads.row >= count) return;
+
+    const auto& job = jobs[threads.row];
+    const int width = job.hands[hero];
+    const int opponents = job.hands[1 - hero];
+    const auto* weights = reach + job.reach[1 - hero];
+    const auto* table = outcomes + job.outcomes + hero * width * opponents;
+    for (int h = threads.first; h < width; h += threads.stride) {
+        float sum = 0;
+        for (int j = 0; j < opponents; j++)
+            sum += table[j * width + h] * weights[j];
+        values[job.values[hero] + h] = job.scale * sum;
+    }
+}
+
 // Normalize positive regrets for training or cumulative strategy weights for screening.
 __device__ void descend_row(RowThreads threads, const Decision* decisions, const float* weights,
                             float* reach, const unsigned* parents) {

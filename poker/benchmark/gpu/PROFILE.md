@@ -14,6 +14,20 @@ python3 -B poker/benchmark/gpu/profile_traversal.py --output /tmp/poker-profile
 See [current turn benchmark menus](../README.md) before comparing with older
 measurements. Earlier tables used the menus stated in each section.
 
+To measure [all-in caching](../../flop.md#called-all-ins) in one build, run
+
+```sh
+python3 -B poker/benchmark/gpu/compare_traversal.py --compare-all-ins \
+    --target 0.001 --interval 25 --iterations 700 --repeat 3 \
+    --cases turn4 flop6-small > /tmp/all-ins.csv
+```
+
+The script alternates which version runs first. It checks that the cache
+was used only in the enabled run and that both solves reached the target.
+The table changes floating-point summation order, which can change the
+iteration count. Compare `wall_ms` for time to target and `gpu_bytes` for
+device storage. The profiler reports the new kernel as `evaluate_all_in`.
+
 To repeat a single case, append `--cases plo6 --iterations 100 --repeat 3`.
 Choose a new output directory to keep earlier measurements. The profiler
 overwrites files of the same name. Use `--binary PATH` to select a CUDA

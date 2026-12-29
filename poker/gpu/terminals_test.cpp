@@ -354,6 +354,88 @@ TEST(Gpu, SmallOmahaRangesUseDirectMasksUnlessGrouped) {
     }
 }
 
+TEST(Gpu, AllInKernelUsesTheCurrentReachAndTheCorrectSeat) {
+    plo::SolverKernels kernels;
+    // Two calls on one board with different reaches. OOP has two hands,
+    // IP has three. Zero counts include both ties and blocked deals.
+    const gpu::Buffer<short> counts(std::vector<short>{
+        12,
+        -8,
+        0,
+        4,
+        -6,
+        0,  // OOP counts, one pair of hands per IP column
+        -12,
+        0,
+        6,
+        8,
+        -4,
+        0,  // IP counts, negated and transposed
+    });
+    const gpu::Buffer<float> reach(std::vector<float>{
+        0.5f,
+        1,
+        0.25f,
+        0,
+        0.5f,
+        0,
+        0.25f,
+        1,
+        0.5f,
+        0,
+    });
+    const gpu::Buffer<plo::AllInJob> jobs(std::vector<plo::AllInJob>{
+        {{2, 3}, {0, 2}, {0, 2}, 0, 2.5f},
+        {{2, 3}, {5, 7}, {5, 7}, 0, 2.5f},
+    });
+    gpu::Buffer<float> values(10);
+    for (int hero : {0, 1}) {
+        gpu::launch_packed<plo::row_block_size, plo::decision_lanes>(
+            kernels.kernel("evaluate_all_in"), 2, jobs.address, hero, counts.address, reach.address,
+            values.address);
+    }
+    EXPECT_EQ(values.download(), (std::vector<float>{0, -5, 5, -10, 7.5f, 30, -15, 5, -2.5f, 0}));
+}
+
+TEST(Gpu, AllInsReplaceOnlyForcedRunoutsInTrainingAndScreening) {
+    for (const auto& spot :
+         {Spot{"Qc7s8c",
+               {"AsKsAd5d4cKc:0.2,AcKdJhTs4s3s", "QdJsTc9h8s6d,QhJcTs9c8h6h:0.4,AcKdQsQh4d3c"},
+               100,
+               100,
+               {100},
+               {},
+               Game::PLO6},
+          // More than one group of 16 hero hands, with several raise histories.
+          Spot{"AcKd8c7h", {"AKQJ&ds", "QJT9&ds"}, 100, 400, {50, 100}, {3}, Game::PLO4}}) {
+        SCOPED_TRACE(spot.board);
+        SolveConfig config{.max_iterations = 700,
+                           .target_exploitability = 0.001,
+                           .evaluation_interval = 25,
+                           .collect_strategies = false,
+                           .fp32 = true,
+                           .gpu_traversal = true};
+        const auto cached = solve(spot, config);
+        config.all_in_cache = false;
+        const auto full = solve(spot, config);
+        EXPECT_GT(cached.stats.gpu_checks, 0u);
+        EXPECT_GT(cached.stats.gpu_all_ins, 0u);
+        EXPECT_EQ(full.stats.gpu_all_ins, 0u);
+        // Rounding near a zero regret can change the number of iterations.
+        // Compare work per pass and independently verified final strategies.
+        auto passes = [](const Result& result) {
+            return 2 * (result.iterations + result.stats.gpu_checks);
+        };
+        EXPECT_LT(cached.stats.gpu_showdowns / passes(cached),
+                  full.stats.gpu_showdowns / passes(full));
+        EXPECT_EQ(cached.stats.gpu_folds / passes(cached), full.stats.gpu_folds / passes(full));
+        EXPECT_LT(cached.stats.gpu_bytes, full.stats.gpu_bytes);
+        EXPECT_TRUE(cached.target_reached);
+        EXPECT_TRUE(full.target_reached);
+        EXPECT_NEAR(cached.oop_ev, full.oop_ev, 0.2);
+    }
+}
+
 TEST(Gpu, BitsetsMatchPhysicalDealsAcrossTilesAndPartialWords) {
     // One extra hand makes the final group of four partial.
     const std::string range = "AKQJ95&ts,AKQT95&ts,AKJT95&ts";

@@ -412,6 +412,7 @@ struct ExecutionTree {
     using Widths = std::array<size_t, 2>;
 
     std::vector<ExecutionNode> nodes;
+    bool has_all_in = false;
     size_t cells = 0;
     std::array<size_t, 3> street_cells{};
 
@@ -481,6 +482,14 @@ private:
         nodes.resize(first + source.children.size());
         for (size_t a = 0; a < source.children.size(); a++)
             emit(source.children[a], first + a, level);
+
+        if (node.kind == Node::Kind::Chance) {
+            const auto& next = nodes[first];
+            node.payoff = next.kind == Node::Kind::Showdown || next.kind == Node::Kind::Chance
+                              ? next.payoff
+                              : 0;
+            has_all_in |= node.payoff > 0;
+        }
     }
 };
 
@@ -747,6 +756,10 @@ struct Traversal {
                      const Values& opponent_reach, Mode mode, const Step* update, size_t depth,
                      Values& values, Worker& worker, const plo::Runouts& cards) {
         const auto p = index_of(player);
+        if (node.payoff > 0 && !cards.all_in.outcomes.empty()) {
+            cards.all_in.evaluate<Real>(p, opponent_reach, node.payoff, values);
+            return;
+        }
         auto& work = cards.branches.front().next ? worker.turn : worker.river;
         std::ranges::fill(values, 0.0);
 
@@ -1158,6 +1171,15 @@ void train_as(const Spot& spot, TrainingRuns runs, const Node& root, const Trave
 
     if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
         result.stats.estimated_bytes = overhead + result.stats.training_bytes;
+        if (runouts && execution.has_all_in) {
+            const auto bytes = runouts->all_in_bytes(deals, config);
+            // Leave an otherwise feasible solve on the original path if the
+            // optional cache would push it over the host memory budget.
+            if ((result.stats.estimated_bytes + bytes + mib - 1) / mib <= config.omaha_memory_mib) {
+                result.stats.all_in_bytes = bytes;
+                result.stats.estimated_bytes += bytes;
+            }
+        }
         result.stats.blocker_slots = deals.slot_count();
         if (config.suit_isomorphism && spot.street() == Street::River)
             result.stats.canonical_board = spot.board;
@@ -1167,8 +1189,10 @@ void train_as(const Spot& spot, TrainingRuns runs, const Node& root, const Trave
         runs.results.front() = std::move(result);
         return;
     }
-    if constexpr (std::is_same_v<GameDeals, plo::Deals>)
+    if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
         check_memory(result.stats.estimated_bytes, config);
+        if (result.stats.all_in_bytes) runouts->build_all_in(deals);
+    }
 
     TrainingStorage<Real> storage(execution.cells, config.gpu_traversal);
     RootWorkers pool(plan.threads);
@@ -1478,6 +1502,7 @@ std::vector<Result> solve_gpu_sweep(const Spot& spot, std::span<const SolveConfi
         if (!run.gpu_traversal || run.estimate_only || run.threads != first.threads ||
             run.omaha_memory_mib != first.omaha_memory_mib ||
             run.gpu_direct_masks != first.gpu_direct_masks ||
+            run.all_in_cache != first.all_in_cache ||
             run.suit_isomorphism != first.suit_isomorphism ||
             run.collect_strategies != first.collect_strategies)
             throw std::invalid_argument(

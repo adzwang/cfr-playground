@@ -102,7 +102,8 @@ river would change the relative probabilities of the runouts.
 
 ### Exact and sampled training
 
-Exact enumeration visits every possible river on every pass. With
+Exact enumeration accounts for every possible river. A [called all-in](flop.md#called-all-ins)
+can reuse the exact win and loss counts calculated at setup. With
 `--sample-rivers --seed=7`, training instead draws one public river
 representative uniformly per iteration. Both players and all turn histories
 use that draw. Every private hand and every action on that branch still

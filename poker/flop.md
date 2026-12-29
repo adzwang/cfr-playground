@@ -53,10 +53,37 @@ ordered pairs to 675. A symmetry used after the turn must preserve the flop,
 the starting ranges and the individual turn card. Different betting histories
 on the same board have independent strategies.
 
-Flop training and evaluation enumerate every legal runout. The
+Flop training and evaluation account for every legal runout. The
 `--sample-rivers` option only applies to solves starting on the turn.
 Start with `--summary` to avoid exporting every table. Without it, histories include both physical cards,
 for example `root/check/check/turn-2d/check/check/river-3h`.
+
+## Called all-ins
+
+After a jam and call, neither player can bet again. For each pair of
+hands, the solver counts wins minus losses across the remaining cards
+once. Ties and blocked pairs contribute zero. On the flop it adds up
+the turn tables, mapping each hand back to its original row.
+
+For example, suppose a PLO6 hand wins 21 rivers, loses 13 and ties 2
+against one opponent hand. A called turn jam contributes
+`stake × (21 − 13) / 36 × opponent reach` to that hand's value.
+Each iteration uses the current opponent reach for that betting history.
+Only the count of 8 is cached. An ordinary call with chips behind still
+leads to the full next betting round.
+
+The CPU and `--gpu-traversal` use this by default for exact Omaha solves
+with at most 128 surviving hands per seat. This limit bounds the cost of
+building a table for every hand pair. Larger ranges, suit isomorphism,
+sampled rivers, streamed GPU terminals and solves without enough host
+memory for the tables use the original traversal. Use `--no-all-in-cache`
+to compare, or set `SolveConfig::all_in_cache = false`.
+
+`--stats` reports host table storage in `all_in_bytes`. A zero means the
+cache was unused. `gpu_all_ins` counts called jams evaluated directly
+across player passes, including GPU best-response checks. The GPU stores
+both table orientations so adjacent threads read adjacent hands. Its
+tables and job records are included in `gpu_bytes`.
 
 ## How the flop rank cache works
 

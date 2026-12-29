@@ -203,7 +203,7 @@ struct GpuTraversal::Impl {
     Table<ChanceLink> links;
     Table<Job> jobs[2];
     std::vector<BlockerBatch> batches[2];
-    size_t showdowns[2];
+    size_t showdowns[2], pairs[2]{};
     Buffer<float> regrets, sums, policy;
     std::unique_ptr<Buffer<float>> reach, values, prefix;
 
@@ -235,8 +235,10 @@ struct GpuTraversal::Impl {
             jobs[p].upload(leaves.jobs);
             showdowns[p] = leaves.showdowns;
             batches[p] = std::move(leaves.batches);
-            for (const auto& batch : batches[p])
+            for (const auto& batch : batches[p]) {
                 prefixes = std::max(prefixes, batch.prefixes);
+                pairs[p] += batch.pairs;
+            }
             bytes += jobs[p].bytes();
         }
 
@@ -280,7 +282,8 @@ struct GpuTraversal::Impl {
         }
         stats.gpu_batches += batches[hero].size();
         stats.gpu_showdowns += showdowns[hero];
-        stats.gpu_folds += jobs[hero].count - showdowns[hero];
+        stats.gpu_pairs += pairs[hero];
+        stats.gpu_folds += jobs[hero].count + pairs[hero] - showdowns[hero];
     }
 };
 

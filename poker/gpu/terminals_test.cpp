@@ -65,6 +65,7 @@ TEST(Gpu, BlockerQueriesMatchDoubleSweeps) {
     }
     EXPECT_EQ(stats.gpu_batches, 2u);
     EXPECT_EQ(stats.gpu_scans, 24u);  // Each fold shares a scan with the following showdown.
+    EXPECT_EQ(stats.gpu_pairs, 24u);
     EXPECT_EQ(stats.gpu_showdowns, 24u);
     EXPECT_EQ(stats.gpu_folds, 24u);
 }
@@ -96,6 +97,33 @@ TEST(Gpu, StreamedScansRespectChangedWeightsBoardsAndBatchBoundaries) {
     EXPECT_EQ(stats.gpu_folds, 513u);
     EXPECT_EQ(stats.gpu_batches, 2u);
     EXPECT_EQ(stats.gpu_scans, 5u);  // Three weights, a board change and a new batch.
+    EXPECT_EQ(stats.gpu_pairs, 0u);
+}
+
+TEST(Gpu, SharedReachPreservesEveryPayoffAndOutputOrder) {
+    const Spot spot{"2c2d6h8sTc", {"AsAh3h4h", "JsJh3s4s"}, 100, 400, {100}, {}, Game::PLO4};
+    const plo::Deals board(spot);
+    SolveStats stats;
+    plo::TerminalBatch batch(stats);
+    // Aces win outright. The first fold can supply a second output
+    // exactly once. The remaining jobs must keep their own payoffs.
+    const std::array reach{0.5f};
+    const std::array changed{0.25f};
+    const std::vector<plo::Terminal> cases{
+        {&board, reach, -50, false}, {&board, reach, 75, false},   {&board, reach, 100, true},
+        {&board, reach, 150, true},  {&board, reach, -200, false}, {&board, changed, 250, true},
+    };
+    batch.begin(Player::OOP, leaves(cases));
+    for (const auto& leaf : cases) {
+        std::array<float, 1> result;
+        batch.consume(leaf, result);
+        EXPECT_EQ(result[0], leaf.payoff * leaf.reach[0]);
+    }
+    batch.end();
+    EXPECT_EQ(stats.gpu_scans, 2u);
+    EXPECT_EQ(stats.gpu_pairs, 1u);
+    EXPECT_EQ(stats.gpu_folds, 3u);
+    EXPECT_EQ(stats.gpu_showdowns, 3u);
 }
 
 TEST(Gpu, TraversalSharesOnlyTheRespondersFoldAndCallScan) {
@@ -107,6 +135,7 @@ TEST(Gpu, TraversalSharesOnlyTheRespondersFoldAndCallScan) {
     EXPECT_EQ(result.stats.gpu_folds, 12u);
     EXPECT_EQ(result.stats.gpu_showdowns, 18u);
     EXPECT_EQ(result.stats.gpu_scans, 24u);
+    EXPECT_EQ(result.stats.gpu_pairs, 6u);
     EXPECT_EQ(result.stats.gpu_batches, 6u);
 }
 

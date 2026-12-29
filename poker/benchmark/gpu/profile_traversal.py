@@ -90,7 +90,8 @@ def trace_summary(path, stats, sms):
     if calls["scan"] != int(stats["gpu_batches"]) or calls["scan"] != calls["evaluate"]:
         raise ValueError("Incorrect number of terminal batches")
     leaves = int(stats["gpu_folds"]) + int(stats["gpu_showdowns"])
-    if extra["evaluate_rows"] != leaves or extra["scan_rows"] > leaves:
+    pairs = int(stats.get("gpu_pairs", 0))
+    if extra["evaluate_rows"] + pairs != leaves or extra["scan_rows"] > extra["evaluate_rows"]:
         raise ValueError("Incorrect number of terminal evaluations or blocker scans")
     if "gpu_scans" in stats and extra["scan_rows"] != int(stats["gpu_scans"]):
         raise ValueError("Blocker scan count disagrees with the solver")
@@ -130,7 +131,7 @@ def profile(args, tmp, env):
                           "profiled_loop_ms", "kernel_span_ms", "kernel_ms", "launch_api_ms",
                           "upload_bytes", "download_bytes", "gpu_bytes", "gap_chips",
                           "launches", "small_launches", "small_kernel_ms", "context_ms",
-                          "gap_pct", "trace_overhead_pct", "scan_rows", "evaluate_rows"])
+                          "gap_pct", "trace_overhead_pct", "scan_rows", "evaluate_rows", "gpu_pairs"])
         detail.writerow(["case", "trial", "operation", "calls", "total_ms", "mean_us"])
         for case in args.cases:
             cmd = [binary, *arguments(case, args.iterations), "--gpu-traversal",
@@ -162,7 +163,7 @@ def profile(args, tmp, env):
                                   100 * (span - gpu) / span,
                                   100 * (float(stats["iteration_seconds"]) /
                                          float(baseline["iteration_seconds"]) - 1),
-                                  extra["scan_rows"], extra["evaluate_rows"]])
+                                  extra["scan_rows"], extra["evaluate_rows"], stats.get("gpu_pairs", 0)])
                 for op, ns in times.items():
                     detail.writerow([case, trial, op, counts[op], ns / 1e6, ns / counts[op] / 1e3])
                 samples.append({k: 100 * times[k] / gpu for k in KERNELS})

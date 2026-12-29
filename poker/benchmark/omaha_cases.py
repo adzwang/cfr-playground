@@ -15,12 +15,32 @@ CASES = {
     "turn4-full-mixed": ("plo4", "AcKd8c7h", "AKQJ&ds", "QJT9&ds"),
     "turn5": ("plo5", "AcKc8c7c", "AKQJ9&ds", "QJT98&ds"),
     "turn6": ("plo6", "AcKc8c7c", "AKQJ95&ts", "QJT986&ts"),
+    "turn4-deep": ("plo4", "AcKd8c7h", "AKQJ,AKQT,AKJT,AQJT", "QJT9,JT98,T987,9876"),
+    "turn5-deep": ("plo5", "AcKd8c7h", "AKQJ9&ds,AKQT9&ds,AKJT9&ds",
+                   "QJT98&ds,JT987&ds,T9876&ds"),
+    "turn6-deep": ("plo6", "AcKd8c7h", "AKQJ95&ts,AKQT95&ts,AKJT95&ts",
+                   "QJT986&ts,JT9875&ts,T98764&ts"),
+    "turn4-weighted-deep": ("plo4", "AcKd8c7h", "rundown&ss,AA&ds,KK&ds,AQJT:0.5",
+                            "rundown&ss,QQ&ds,JJ&ds,JT98,T987,AKQJ&ss"),
     "symmetric": ("plo6", "AcKc8c7c2c", "rundown&ss", "rundown&ts"),
 }
+
+# Keep ranges fixed across betting menus so their costs can be compared.
+CASES["turn4-deep-sizes"] = CASES["turn4-deep"]
+CASES["turn4-deep-raises"] = CASES["turn4-wide"]
 
 
 def arguments(case, iterations):
     game, board, oop, ip = CASES[case]
+    if case.endswith("-deep"):
+        return [f"--game={game}", board, oop, ip, "100", "800", "50,100", str(iterations),
+                "3x,max", "--algorithm=dcfr", "--summary"]
+    if case == "turn4-deep-sizes":
+        return [f"--game={game}", board, oop, ip, "100", "800", "standard", str(iterations),
+                "3x,max", "--river-bets=50,100", "--algorithm=dcfr", "--summary"]
+    if case == "turn4-deep-raises":
+        return [f"--game={game}", board, oop, ip, "100", "600", "standard", str(iterations),
+                "--algorithm=dcfr", "--summary"]
     if case.startswith("flop"):
         sizes = "standard" if case == "flop4-standard" else "pot"
         opening = "standard" if sizes == "standard" else "100"

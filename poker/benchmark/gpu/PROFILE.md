@@ -36,7 +36,8 @@ record, the terminal batch counts and the size of the final download.
   creation time is a traced driver measurement.
 * `scan_rows` and `evaluate_rows` count the jobs across all batches using
   the observed CUDA grid heights. The profiler checks these against
-  `gpu_scans` when available and the sum of folds and showdowns.
+  `gpu_scans` when available and `gpu_folds + gpu_showdowns - gpu_pairs`.
+  Each paired evaluation produces two outputs.
 * `gap_pct` is the percentage of time between the first kernel start and last
   kernel finish outside these kernels on the solver's single stream. It can
   include scheduling delays. Small launches have fewer blocks than the GPU
@@ -75,7 +76,10 @@ to select a subset. Each CSV row records one solve. The `gpu_bytes` column
 counts explicit solver buffers and excludes driver and context memory.
 Use `--terminals` to compare the single-worker streaming mode. It does
 not report device bytes. The scan count is blank for builds predating
-the counter.
+the counter. Pass `--target 0.001 --interval 50` to check exploitability
+every 50 iterations and stop at 0.1% of the starting pot. In this mode
+`--iterations` sets the cap. Check `target_met` alongside the actual
+iteration count and `gap_chips` in the CSV.
 
 ## RTX 3060 kernel times before interleaving
 
@@ -263,4 +267,67 @@ kernels are `deal` and `average`. Percentages are rounded.
 ```sh
 python3 -B poker/benchmark/gpu/profile_traversal.py --iterations 80 --repeat 3 \
     --cases plo6 plo5 turn4-full-mixed flop4 flop6 --output /tmp/packed-profile
+```
+
+## Sharing fold and call queries
+
+When hero faces a river bet, the call calculation already reads the
+compatible opponent weight for the fold. The GPU now accumulates that
+weight while computing showdown values and writes both action payoffs.
+The baseline at `e2e7aae` already shared the prefix scan. In each of the
+four deep fixtures, 2,880 pairs per iteration reduced evaluation rows
+from 14,556 to 11,676 (19.8%). The number of scans stayed at 11,676.
+
+The [fixtures](../omaha_cases.py) use synthetic ranges on Ac Kd 8c 7h,
+100 chips in the pot and 800 behind. Both seats can open for half pot
+or pot and raise to 3× or the legal maximum on the turn. River openings
+are pot-sized up to the remaining stack. These tests enumerate all 48
+river cards. They use the solver's usual card removal for both ranges.
+
+### Time to 0.1% of pot on an RTX 3060
+
+Medians of four pairs with alternating order. FP32 DCFR ran on the GPU.
+The loop includes double-precision CPU best responses every 50 iterations.
+Process time also includes CUDA setup, tree construction and shutdown.
+Both builds first passed at the same checkpoint and returned identical
+full-precision EV and exploitability summaries in each case.
+
+| Case | OOP × IP hands | Iterations | Exploitability in chips | Loop ms before → after | Saved ms (%) | Process ms before → after | Saved ms (%) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| turn4-deep | 624 × 736 | 100 | 0.094696 | 524.47 → 503.35 | 21.12 (4.0%) | 1,067.81 → 1,038.41 | 29.40 (2.8%) |
+| turn5-deep | 810 × 900 | 100 | 0.088661 | 879.00 → 835.72 | 43.28 (4.9%) | 1,458.37 → 1,408.79 | 49.59 (3.4%) |
+| turn6-deep | 612 × 678 | 100 | 0.070907 | 856.74 → 798.60 | 58.14 (6.8%) | 1,416.97 → 1,353.94 | 63.04 (4.4%) |
+| turn4-weighted-deep | 2,554 × 3,139 | 150 | 0.088975 | 6,940.23 → 6,291.49 | 648.73 (9.3%) | 7,992.78 → 7,362.49 | 630.28 (7.9%) |
+
+The smaller three cases also ran for 160 iterations with one final check.
+Loop savings were 36.61 ms (4.7%), 99.74 ms (7.4%) and 132.30 ms (10.0%)
+respectively. Short trials were noisier. At 50 iterations the PLO6 loop
+took 40.09 ms longer (8.2%). A separate 30-iteration CUPTI trace per case
+put scan plus evaluation at 53.7%, 66.2% and 73.0% of GPU kernel time.
+
+### Larger betting menus
+
+`turn4-deep-sizes` keeps 624 × 736 hands and 800 behind, uses all standard
+PLO turn openings and allows half-pot and pot river openings. It produced
+98,048 terminal outputs per iteration and allocated 1,022 MiB on the GPU.
+`turn4-deep-raises` uses 87 × 103 hands and 600 behind with the standard
+turn opening and repeated raise menus, then pot-sized river openings.
+It produced 478,416 outputs and allocated 824 MiB. These were 12-iteration
+stress tests. Neither reached the accuracy target in that time.
+
+### Reproducing the comparisons
+
+Save the baseline as `/tmp/river-before` as described above. Run from the
+repository root with the updated CUDA binary in `bazel-bin/poker/river`.
+
+```sh
+compare=poker/benchmark/gpu/compare_traversal.py
+python3 -B "$compare" /tmp/river-before --iterations 1000 --repeat 4 --target 0.001 --interval 50 \
+    --cases turn4-deep turn5-deep turn6-deep > /tmp/deep-target.csv
+python3 -B "$compare" /tmp/river-before --iterations 500 --repeat 4 --target 0.001 --interval 50 \
+    --cases turn4-weighted-deep > /tmp/weighted-target.csv
+python3 -B "$compare" /tmp/river-before --iterations 160 --repeat 4 \
+    --cases turn6-deep turn4-deep turn5-deep > /tmp/deep-fixed.csv
+python3 -B "$compare" /tmp/river-before --iterations 12 --repeat 2 \
+    --cases turn4-deep-sizes turn4-deep-raises > /tmp/deep-stress.csv
 ```

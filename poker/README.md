@@ -86,11 +86,15 @@ startup and a separate iteration time including evaluation checkpoints.
 
 Both modes share a blocker scan when consecutive leaves in a batch have
 the same board and opponent reach. For example, when hero faces a river
-bet, folding and calling both use the opponent's betting range. Each action
-still gets its own payoff. The solver rebuilds the sums for every player
-pass. With `--stats`, the number of scans saved is
-`gpu_folds + gpu_showdowns - gpu_scans`. A single batch can run many scans.
-See [GPU profiling](benchmark/gpu/PROFILE.md) for a before-and-after benchmark.
+bet, folding and calling both use the opponent's betting range. For each
+hero hand the call already looks up the total compatible weight needed by
+the fold. The GPU now writes both payoffs in that same loop. The solver
+rebuilds the sums for every player pass.
+
+With `--stats`, `gpu_pairs` counts the fold/call pairs evaluated together.
+The number of evaluation rows is `gpu_folds + gpu_showdowns - gpu_pairs`.
+`gpu_scans` counts the scans that produced the prefix sums for those rows.
+See [the turn benchmarks](benchmark/gpu/PROFILE.md#sharing-fold-and-call-queries).
 
 ## Benchmarks and verification
 

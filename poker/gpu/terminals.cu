@@ -48,20 +48,22 @@ extern "C" __global__ void evaluate(const Job* jobs, const float* sums, float* v
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
 
     for (int i = id; i < job.hands; i += gridDim.x * blockDim.x) {
-        float value = 0;
+        float showdown = 0;
+        float fold = 0;
         const QueryRow row = job.rows[i];
         for (int j = 0; j < row.count; ++j) {
             const int k = row.first + j * row.stride;
             const Query q = job.queries[k];
             const float total = mass(prefix, q.total);
+            fold += total;
             if (job.showdown) {
                 // A tie contributes zero. Only strictly stronger hands beat us.
                 const float losses = total - mass(prefix, q.weaker_or_tied);
-                value += mass(prefix, q.weaker) - losses;
-            } else {
-                value += total;
+                showdown += mass(prefix, q.weaker) - losses;
             }
         }
-        values[job.values + i] = job.payoff * (job.showdown ? value : fmaxf(0.0f, value));
+        if (job.fold_values >= 0)
+            values[job.fold_values + i] = job.fold_payoff * fmaxf(0.0f, fold);
+        values[job.values + i] = job.payoff * (job.showdown ? showdown : fmaxf(0.0f, fold));
     }
 }

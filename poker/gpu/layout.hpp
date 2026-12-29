@@ -48,6 +48,9 @@ struct Job {
     int values;
     float payoff;
     int showdown;
+    // A showdown can also produce a fold at a separate output offset.
+    int fold_values;  // -1 when there is no second output
+    float fold_payoff;
 };
 
 // Child rows at a decision have the same width as their parent.

@@ -174,6 +174,7 @@ void BoardPlans::upload(std::span<const Deals* const> boards, int hero) {
 
         TerminalPlan plan(*board, hero);
         auto& device = entry->second;
+        device.job.fold_values = -1;
         device.job.short_lists = plan.scans.short_lists;
         device.job.lists = int(plan.scans.segments.size());
         device.job.hands = int(plan.rows.size());
@@ -258,7 +259,7 @@ struct TerminalBatch::Impl {
         size_t values = 0;
         BlockerBatch batch;
 
-        while (jobs.size() < batch_limit && *cursor != stream->end()) {
+        while (outputs.size() < batch_limit && *cursor != stream->end()) {
             const Terminal leaf = **cursor;
             if (leaf.reach.size() != leaf.board->initial[1 - hero].size())
                 throw std::logic_error("GPU reach width differs from the board's opponent range");
@@ -301,6 +302,7 @@ struct TerminalBatch::Impl {
         check(cuMemcpyDtoH(results.data(), output->address, values * sizeof(float)));
         stats.gpu_batches++;
         stats.gpu_scans += batch.scans;
+        stats.gpu_pairs += batch.pairs;
     }
 };
 

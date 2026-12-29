@@ -5,6 +5,7 @@
 #include <cupti_profiler_target.h>
 
 #include <iostream>
+#include <string_view>
 
 namespace {
 
@@ -43,8 +44,9 @@ int main(int argc, char** argv) try {
     gpu::check(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 0));
     std::cout << "SMs=" << sms << " threads_per_SM=" << threads << '\n';
 
-    constexpr int block = 128;
-    for (const char* name : {"descend", "deal", "scan", "evaluate", "average", "ascend"}) {
+    for (const char* name :
+         {"descend", "deal", "scan", "evaluate", "evaluate_bitsets", "average", "ascend"}) {
+        const int block = std::string_view(name) == "evaluate_bitsets" ? 256 : 128;
         const auto kernel = module.kernel(name);
         int blocks, registers, local;
         gpu::check(cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, block, 0));

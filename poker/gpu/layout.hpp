@@ -61,6 +61,27 @@ struct Job {
     float fold_payoff;
 };
 
+// In PLO6 each set bit represents one physical opponent hand. These
+// boundaries split the sorted opponent range into wins, ties and losses.
+struct BitsetHand {
+    int weaker;
+    int weaker_or_tied;
+    unsigned char cards[6];
+};
+
+struct BitsetJob {
+    int hands;
+    int opponents;
+    int words;       // 32 opponents per word, rounded up
+    int masks;       // First word of the 52 card masks
+    int first_hand;  // First BitsetHand on this board
+    int reach;
+    int showdown_values;  // -1 when only a fold is requested
+    int fold_values;      // -1 when only a showdown is requested
+    float payoff;
+    float fold_payoff;
+};
+
 // The first river decision for each seat reads a turn row through a
 // river-to-turn hand map. All other decision inputs are contiguous.
 struct ReachRow {

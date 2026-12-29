@@ -62,7 +62,7 @@ def trace_summary(path, stats, sms):
         if kind == "kernel":
             if name not in KERNELS:
                 raise ValueError(f"Unclassified CUDA kernel {name}")
-            if name in ("scan", "evaluate"):
+            if name in ("scan", "evaluate", "evaluate_bitsets"):
                 extra[name + "_rows"] += int(row["grid_y"])
             # An SM is a streaming multiprocessor. A block runs on a single SM.
             if int(row["grid_x"]) * int(row["grid_y"]) < sms:
@@ -71,7 +71,7 @@ def trace_summary(path, stats, sms):
             kernels.add(row["id"])
             starts.append(start)
             ends.append(end)
-            if int(row["threads"]) != 128:
+            if int(row["threads"]) != (256 if name == "evaluate_bitsets" else 128):
                 raise ValueError("Recheck resources.cpp for a new CUDA block size")
         elif kind == "driver":
             if name.startswith("cuCtxCreate"):
@@ -87,11 +87,15 @@ def trace_summary(path, stats, sms):
 
     if not kernels or launches != kernels or len(kernels) != len(starts):
         raise ValueError("Missing or unmatched CUPTI kernel records")
-    if calls["scan"] != int(stats["gpu_batches"]) or calls["scan"] != calls["evaluate"]:
+    batches = calls["scan"] + calls["evaluate_bitsets"]
+    if batches != int(stats["gpu_batches"]) or calls["scan"] != calls["evaluate"]:
         raise ValueError("Incorrect number of terminal batches")
     leaves = int(stats["gpu_folds"]) + int(stats["gpu_showdowns"])
     pairs = int(stats.get("gpu_pairs", 0))
-    if extra["evaluate_rows"] + pairs != leaves or extra["scan_rows"] > extra["evaluate_rows"]:
+    bits = extra["evaluate_bitsets_rows"]
+    if bits != int(stats.get("gpu_bitsets", 0)):
+        raise ValueError("Bitset row count disagrees with the solver")
+    if extra["evaluate_rows"] + bits + pairs != leaves or extra["scan_rows"] > extra["evaluate_rows"]:
         raise ValueError("Incorrect number of terminal evaluations or blocker scans")
     if "gpu_scans" in stats and extra["scan_rows"] != int(stats["gpu_scans"]):
         raise ValueError("Blocker scan count disagrees with the solver")
@@ -118,7 +122,7 @@ def profile(args, tmp, env):
     shutil.copy2(args.binary, binary)
     source = tmp / "kernels.cu"
     source.write_text("\n".join((ROOT / "poker/gpu" / name).read_text()
-                                for name in ["layout.hpp", "terminals.cu", "traversal.cu"]))
+                                for name in ["layout.hpp", "terminals.cu", "traversal.cu", "bitsets.cu"]))
     device = subprocess.check_output([tmp / "resources", source], env=env, text=True)
     (out / "resources.txt").write_text(device)
     print(device, end="", flush=True)
@@ -131,7 +135,8 @@ def profile(args, tmp, env):
                           "profiled_loop_ms", "kernel_span_ms", "kernel_ms", "launch_api_ms",
                           "upload_bytes", "download_bytes", "gpu_bytes", "gap_chips",
                           "launches", "small_launches", "small_kernel_ms", "context_ms",
-                          "gap_pct", "trace_overhead_pct", "scan_rows", "evaluate_rows", "gpu_pairs"])
+                          "gap_pct", "trace_overhead_pct", "scan_rows", "evaluate_rows", "gpu_pairs",
+                          "bitset_rows"])
         detail.writerow(["case", "trial", "operation", "calls", "total_ms", "mean_us"])
         for case in args.cases:
             cmd = [binary, *arguments(case, args.iterations), "--gpu-traversal",
@@ -163,7 +168,8 @@ def profile(args, tmp, env):
                                   100 * (span - gpu) / span,
                                   100 * (float(stats["iteration_seconds"]) /
                                          float(baseline["iteration_seconds"]) - 1),
-                                  extra["scan_rows"], extra["evaluate_rows"], stats.get("gpu_pairs", 0)])
+                                  extra["scan_rows"], extra["evaluate_rows"], stats.get("gpu_pairs", 0),
+                                  extra["evaluate_bitsets_rows"]])
                 for op, ns in times.items():
                     detail.writerow([case, trial, op, counts[op], ns / 1e6, ns / counts[op] / 1e3])
                 samples.append({k: 100 * times[k] / gpu for k in KERNELS})
@@ -175,7 +181,7 @@ def profile(args, tmp, env):
                 print(f"  {name:10} {share:5.1f}%", flush=True)
 
 
-KERNELS = ["scan", "evaluate", "descend", "ascend", "deal", "average"]
+KERNELS = ["scan", "evaluate", "evaluate_bitsets", "descend", "ascend", "deal", "average"]
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Trace full CUDA traversal after building with --config=cuda")

@@ -27,24 +27,26 @@ results match. It also checks every traced launch against its GPU kernel
 record, the terminal batch counts and the size of the final download.
 
 * `timings.csv` lists calls, total milliseconds and mean microseconds per
-  operation. The six named kernels run on the GPU. The launch row measures
+  operation. The named kernels run on the GPU. The launch row measures
   CPU driver calls which can overlap GPU execution, including waits for
   queue space. Adding that row to GPU time would double count work.
 * `runs.csv` gives process and loop times without tracing and loop time with
   tracing. The loop includes the final best-response check. Whole-process time
   also includes startup, module loading, setup, EV and teardown. The context
   creation time is a traced driver measurement.
-* `scan_rows` and `evaluate_rows` count the jobs across all batches using
-  the observed CUDA grid heights. The profiler checks these against
-  `gpu_scans` when available and `gpu_folds + gpu_showdowns - gpu_pairs`.
-  Each paired evaluation produces two outputs.
+* `scan_rows`, `evaluate_rows` and `bitset_rows` count jobs from observed
+  CUDA grid heights. The profiler checks scans against `gpu_scans` and
+  bitset evaluations against `gpu_bitsets`. The two evaluation counts
+  sum to `gpu_folds + gpu_showdowns - gpu_pairs`. Each paired evaluation
+  produces two outputs.
 * `gap_pct` is the percentage of time between the first kernel start and last
   kernel finish outside these kernels on the solver's single stream. It can
   include scheduling delays. Small launches have fewer blocks than the GPU
   has streaming multiprocessors. Even perfect scheduling cannot give each
   multiprocessor one block in such a launch.
 * `resources.txt` gives the [driver's occupancy ceiling](resources.cpp)
-  for 128 threads per block and checks counter permissions. Actual occupancy,
+  for each block size and checks counter permissions. Bitsets use 256
+  threads per block. The other kernels use 128. Actual occupancy,
   SM utilisation, cache hit rates, bandwidth and warp stalls require a separate
   hardware-counter profile. The test machine returned
   `CUPTI_ERROR_INSUFFICIENT_PRIVILEGES` for counter access.
@@ -79,7 +81,9 @@ not report device bytes. The scan count is blank for builds predating
 the counter. Pass `--target 0.001 --interval 50` to check exploitability
 every 50 iterations and stop at 0.1% of the starting pot. In this mode
 `--iterations` sets the cap. Check `target_met` alongside the actual
-iteration count and `gap_chips` in the CSV.
+iteration count and `gap_chips` in the CSV. When comparing bitsets with
+prefix sums, use [the target-based comparison](#selective-plo6-bitsets)
+to account for the different floating-point summation order.
 
 ## RTX 3060 kernel times before interleaving
 
@@ -483,4 +487,69 @@ python3 -B "$compare" /tmp/river-before --iterations 500 --target 0.001 --interv
     --cases turn4-weighted-deep --repeat 2 > /tmp/fusion-weighted.csv
 python3 -B "$compare" /tmp/river-before --iterations 500 --target 0.001 --interval 50 \
     --cases turn4-deep-sizes turn4-deep-raises --repeat 1 > /tmp/fusion-menus.csv
+```
+
+## Selective PLO6 bitsets
+
+On a turn with N and M hands, let E count both players' full-range
+entries and all their shared subset entries after dead hands are removed.
+The solver selects bitsets when `floor(N * M / 32) <= E`. This empirical
+rule compares the cost of testing groups of 32 opponents against the
+cost of scanning the lists. For equal range sizes, more shared card
+subsets make the lists longer.
+
+The rule applies to full GPU traversal from a PLO6 turn. If suit grouping
+combines hands on any board, the solver keeps prefix sums. It also keeps
+them when both players have fewer than 32 hands. In a 3 × 2 turn test
+over 400 iterations, building the shared lookup tables for bitsets cost
+38 ms extra (166 → 204 ms, median of three pairs).
+
+Each bitset job reads six card masks to eliminate blocked hands. It
+builds all 16 subset sums for each group of four opponent reaches in
+shared memory. One lookup then returns the weight of the compatible
+subset. At a showdown the sorted opponent range has two boundaries.
+Hands below the first lose to hero, hands between the boundaries tie
+and hands above the second beat hero. The kernel splits a group when
+it crosses either boundary. Padding in the final group has zero weight.
+
+### Time to 0.1% of pot on an RTX 3060
+
+The baseline at `9328911` already fuses the first river decisions.
+These [PLO6 fixtures](../omaha_cases.py) have a 100-chip pot, 800 behind,
+half-pot and pot turn openings, 3× and maximum raises and pot-sized
+river openings. DCFR uses exact chance and checks the target every 50
+iterations. The loop includes those checks. Process time includes setup
+and shutdown. Timings are medians of four alternating pairs for the
+first two rows and two pairs for the rest.
+
+| Case | Method | Iterations | Loop ms before → after | Saved ms (%) | Process ms before → after | Saved ms (%) | GPU MiB saved | Gap in chips before → after |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| turn6-deep | Bitsets | 100 | 997.48 → 869.88 | 127.60 (12.8%) | 1,442.90 → 1,305.66 | 137.24 (9.5%) | 21.70 | 0.07091 → 0.06551 |
+| turn6-weighted-deep | Bitsets | 100 | 983.00 → 849.69 | 133.31 (13.6%) | 1,429.82 → 1,288.75 | 141.07 (9.9%) | 21.70 | 0.06966 → 0.06924 |
+| turn6-overlap-deep | Bitsets | 100 | 3,832.93 → 1,027.26 | 2,805.67 (73.2%) | 4,459.61 → 1,497.10 | 2,962.51 (66.4%) | 64.54 | 0.08555 → 0.09532 |
+| turn6-apart-deep | Prefix | 150 | 543.55 → 539.26 | 4.30 (0.8%) | 953.46 → 945.55 | 7.91 (0.8%) | 0.00 | 0.08085 → 0.08085 |
+| turn6-monotone-deep | Bitsets | 300 | 3,002.33 → 2,468.05 | 534.28 (17.8%) | 3,457.58 → 2,900.51 | 557.07 (16.1%) | 21.78 | 0.07617 → 0.07275 |
+
+The overlap and apart cases both have 612 hands per player. The apart
+case kept prefix sums and produced identical full-precision output. Its
+small timing difference is within run-to-run variation. For the four
+bitset cases, both builds reached the target at the same checkpoint.
+FP32 addition order changed the final gaps in both directions. The
+largest OOP EV difference was below 0.0008 chip.
+
+To reproduce, save the CUDA executable from `9328911` as
+`/tmp/river-before` and run the following commands. The optional
+`--compare-bitsets` mode requires the target to be met in every run.
+It checks identical output across runs using the same method, and
+records both EV and exploitability for comparisons between methods.
+The default comparison still checks identical output across builds.
+
+```sh
+bazel build --config=cuda //poker:river
+compare=poker/benchmark/gpu/compare_traversal.py
+python3 -B "$compare" /tmp/river-before --compare-bitsets --target 0.001 --interval 50 \
+    --iterations 500 --repeat 4 --cases turn6-deep turn6-weighted-deep > /tmp/bitsets-deep.csv
+python3 -B "$compare" /tmp/river-before --compare-bitsets --target 0.001 --interval 50 \
+    --iterations 500 --repeat 2 --cases turn6-overlap-deep turn6-apart-deep turn6-monotone-deep \
+    > /tmp/bitsets-extra.csv
 ```

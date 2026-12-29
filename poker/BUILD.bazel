@@ -20,7 +20,7 @@ cc_binary(
 
 genrule(
     name = "terminal_source",
-    srcs = ["gpu/layout.hpp", "gpu/terminals.cu", "gpu/traversal.cu"],
+    srcs = ["gpu/layout.hpp", "gpu/terminals.cu", "gpu/traversal.cu", "gpu/bitsets.cu"],
     outs = ["gpu/terminals.inc"],
     cmd = "cat $(SRCS) | $(execpath :compile_ptx) > $@",
     tags = ["manual"],
@@ -51,6 +51,8 @@ cc_library(
         "traversal_plan.hpp",
     ] + select({
         ":cuda_enabled": [
+            "gpu/bitsets.cpp",
+            "gpu/bitsets.hpp",
             "gpu/blockers.hpp",
             "gpu/device.hpp",
             "gpu/kernels.cpp",

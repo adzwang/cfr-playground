@@ -42,10 +42,10 @@ def main():
             args.append("--isomorphism")
         times = {mode: [] for mode in modes}
         for trial in range(options.repeat):
-            # Rotate the first run. Each process pays its own setup and runtime compilation.
+            # Rotate the first run. Each process pays its own setup costs.
             offset = trial % len(modes)
             order = list(modes)
-            cuda_result = None
+            prefix_result = None
             for mode in order[offset:] + order[:offset]:
                 start = time.perf_counter()
                 result = subprocess.run(args + modes[mode], capture_output=True, text=True)
@@ -56,10 +56,12 @@ def main():
                 count = int(re.search(r"iterations (\d+)", result.stdout)[1])
                 gap = float(re.search(r"exploitability (\S+)", result.stdout)[1])
                 ev = float(re.search(r"OOP EV (\S+)", result.stdout)[1])
-                if mode != "cpu":
-                    if cuda_result is not None and cuda_result != (count, gap, ev):
+                # Only prefix scans use the same FP32 summation order
+                # in both CUDA modes. Compare bitsets by time to target.
+                if mode != "cpu" and not int(stats.get("gpu_bitsets", 0)):
+                    if prefix_result is not None and prefix_result != (count, gap, ev):
                         raise ValueError(f"CUDA modes disagree on {case}")
-                    cuda_result = (count, gap, ev)
+                    prefix_result = (count, gap, ev)
                 # Each benchmark fixture starts with 100 chips in the pot.
                 passed = gap <= 100 * options.target
                 if passed:

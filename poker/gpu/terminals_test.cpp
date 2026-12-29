@@ -1,6 +1,7 @@
 // Compare CUDA fold and showdown vectors and multi-street training with the CPU Omaha solver.
 
 #include "terminals.hpp"
+#include "bitsets.hpp"
 #include "kernels.hpp"
 
 #include <gtest/gtest.h>
@@ -184,6 +185,104 @@ TEST(Gpu, TraversalSharesOnlyTheRespondersFoldAndCallScan) {
     EXPECT_EQ(result.stats.gpu_batches, 6u);
 }
 
+TEST(Gpu, BitsetsMatchPhysicalDealsAcrossTilesAndPartialWords) {
+    // The same classes on both sides produce both blocked combos and
+    // legal ties. One extra hand makes the final group of four partial.
+    const std::string range = "AKQJ95&ts,AKQT95&ts,AKJT95&ts";
+    const Spot spot{"AcKd8c7h2c", {range, range + ",AsKcQsJhTs4h"}, 100, 400, {100}, {},
+                    Game::PLO6};
+    const plo::Deals board(spot);
+    ASSERT_GT(board.hands[0].size(), 512u);
+    ASSERT_NE(board.hands[1].size() % 4, 0u);
+
+    plo::BitsetPlan plan;
+    for (int hero : {0, 1}) {
+        const int n = board.hands[hero].size();
+        plan.append(board, hero, 0, 0, false, -50);
+        plan.append(board, hero, 0, n, true, 150);
+        // Different reaches must keep separate jobs.
+        plan.append(board, hero, 0, 2 * n, false, 50);
+        plan.append(board, hero, 1, 3 * n, true, 100);
+    }
+
+    plo::SolverKernels kernels;
+    plo::BitsetTerminals terminals(kernels, plan);
+    for (int hero : {0, 1}) {
+        const auto& own = board.hands[hero];
+        const auto& other = board.hands[1 - hero];
+        const size_t n = own.size();
+        // Binary fractions keep every weighted sum exact in FP32.
+        std::vector<float> weights(other.size() + 1);
+        for (size_t j = 0; j < weights.size(); j++)
+            weights[j] = (j * 7 % 17) / 16.0f;
+
+        SolveStats stats;
+        gpu::Buffer<float> reach(weights), values(4 * n);
+        terminals.run(hero, reach.address, values.address, stats);
+        const auto result = values.download();
+        EXPECT_EQ(stats.gpu_pairs, 1u);
+        EXPECT_EQ(stats.gpu_bitsets, 3u);
+        EXPECT_EQ(stats.gpu_scans, 0u);
+
+        size_t ties = 0;
+        for (size_t i = 0; i < n; i++) {
+            double mass = 0, profit = 0, shifted = 0;
+            for (size_t j = 0; j < other.size(); j++) {
+                if (own[i].mask() & other[j].mask()) continue;
+                const int sign = (own[i].rank > other[j].rank) - (own[i].rank < other[j].rank);
+                ties += sign == 0;
+                mass += weights[j];
+                profit += weights[j] * sign;
+                shifted += weights[j + 1] * sign;
+            }
+            ASSERT_EQ(result[i], -50 * mass) << i;
+            ASSERT_EQ(result[n + i], 150 * profit) << i;
+            ASSERT_EQ(result[2 * n + i], 50 * mass) << i;
+            ASSERT_EQ(result[3 * n + i], 100 * shifted) << i;
+        }
+        EXPECT_GT(ties, 0u);
+    }
+}
+
+TEST(Gpu, SelectsPlo6BitsetsByOverlapForEachTurnSolve) {
+    Spot spot{"AcKd8c7h", {"AKQJ95&ts", "AKQJ95&ts"}, 100, 100, {100}, {}, Game::PLO6};
+    SolveConfig config{
+        .max_iterations = 3, .collect_strategies = false, .fp32 = true, .gpu_traversal = true};
+    const auto shared = solve(spot, config);
+    EXPECT_GT(shared.stats.gpu_bitsets, 0u);
+    EXPECT_EQ(shared.stats.gpu_scans, 0u);
+    EXPECT_GT(shared.stats.gpu_pairs, 0u);
+    EXPECT_EQ(shared.stats.gpu_bitsets + shared.stats.gpu_pairs,
+              shared.stats.gpu_folds + shared.stats.gpu_showdowns);
+
+    // The first averaged policy uses binary fractions here, so its EV
+    // and gap can be checked exactly against the streamed prefix path.
+    auto first = config;
+    first.max_iterations = 1;
+    const auto bitsets = solve(spot, first);
+    first.gpu_traversal = false;
+    first.gpu_terminals = true;
+    const auto prefix = solve(spot, first);
+    EXPECT_EQ(bitsets.oop_ev, prefix.oop_ev);
+    EXPECT_EQ(bitsets.exploitability, prefix.exploitability);
+
+    spot.ranges[1] = "T87643&ts";
+    const auto apart = solve(spot, config);
+    EXPECT_EQ(apart.stats.hands, shared.stats.hands);
+    EXPECT_EQ(apart.stats.gpu_bitsets, 0u);
+    EXPECT_GT(apart.stats.gpu_scans, 0u);
+
+    // The bitset evaluator indexes physical hands, whereas each grouped
+    // reach column here represents several equivalent hands.
+    spot.board = "AcKc8c7c";
+    spot.ranges[1] = spot.ranges[0];
+    config.suit_isomorphism = true;
+    const auto grouped = solve(spot, config);
+    ASSERT_LT(grouped.stats.policy_rows[0], grouped.stats.hands[0]);
+    EXPECT_EQ(grouped.stats.gpu_bitsets, 0u);
+    EXPECT_GT(grouped.stats.gpu_scans, 0u);
+}
+
 TEST(Gpu, UnequalQueryCountsAcrossWarpBoundaries) {
     // One opponent hand is also in hero's range. That hero row uses
     // all 64 subset lookups. Neighbours can have far fewer shared cards.
@@ -303,6 +402,7 @@ TEST(Gpu, TraversalMatchesExportedPoliciesAndCheckpoints) {
         config.gpu_traversal = true;
         config.threads = 4;
         const auto device = solve(spot, config);
+        EXPECT_EQ(device.stats.gpu_bitsets, 0u);
         EXPECT_EQ(gaps, expected);
         EXPECT_EQ(reference.stats.gpu_folds, device.stats.gpu_folds);
         EXPECT_EQ(reference.stats.gpu_showdowns, device.stats.gpu_showdowns);

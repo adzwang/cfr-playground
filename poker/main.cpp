@@ -311,7 +311,7 @@ int main(int argc, char** argv) try {
         if (config.gpu_terminals || config.gpu_traversal) {
             std::cerr << " gpu_batches=" << info.gpu_batches << " gpu_folds=" << info.gpu_folds
                       << " gpu_showdowns=" << info.gpu_showdowns << " gpu_scans=" << info.gpu_scans
-                      << " gpu_pairs=" << info.gpu_pairs;
+                      << " gpu_pairs=" << info.gpu_pairs << " gpu_bitsets=" << info.gpu_bitsets;
         }
         if (config.fp32) std::cerr << " training=fp32";
         std::cerr << " training_bytes=" << info.training_bytes;

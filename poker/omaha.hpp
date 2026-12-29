@@ -101,6 +101,7 @@ private:
 
     friend class Runouts;
     friend struct TerminalPlan;
+    friend struct BitsetPlan;
 
     // River views change row order and ranks. They all share the immutable
     // subset ID arrays built for the starting street.

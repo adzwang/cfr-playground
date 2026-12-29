@@ -20,6 +20,8 @@ CASES = {
                    "QJT98&ds,JT987&ds,T9876&ds"),
     "turn6-deep": ("plo6", "AcKd8c7h", "AKQJ95&ts,AKQT95&ts,AKJT95&ts",
                    "QJT986&ts,JT9875&ts,T98764&ts"),
+    "turn6-weighted-deep": ("plo6", "AcKd8c7h", "AKQJ95&ts:0.25,AKQT95&ts,AKJT95&ts:0.5",
+                            "QJT986&ts,JT9875&ts:0.75,T98764&ts:0.1"),
     "turn4-weighted-deep": ("plo4", "AcKd8c7h", "rundown&ss,AA&ds,KK&ds,AQJT:0.5",
                             "rundown&ss,QQ&ds,JJ&ds,JT98,T987,AKQJ&ss"),
     "symmetric": ("plo6", "AcKc8c7c2c", "rundown&ss", "rundown&ts"),
@@ -28,6 +30,13 @@ CASES = {
 # Keep ranges fixed across betting menus so their costs can be compared.
 CASES["turn4-deep-sizes"] = CASES["turn4-deep"]
 CASES["turn4-deep-raises"] = CASES["turn4-wide"]
+
+
+# Same widths, different numbers of shared blocker subsets.
+game, board, oop, ip = CASES["turn6-deep"]
+CASES["turn6-overlap-deep"] = (game, board, oop, oop)
+CASES["turn6-apart-deep"] = (game, board, oop, "876432&ts,876532&ts,876542&ts")
+CASES["turn6-monotone-deep"] = (game, "AcKc8c7c", oop, ip)
 
 
 def arguments(case, iterations):

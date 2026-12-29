@@ -2,11 +2,13 @@
 
 #include "traversal.hpp"
 
+#include "bitsets.hpp"
 #include "blockers.hpp"
 #include "kernels.hpp"
 
 #include <deque>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 
 namespace river::plo {
@@ -44,12 +46,12 @@ struct Leaves {
     std::vector<BlockerBatch> batches;
     size_t showdowns = 0;
 
-    void append(const DevicePlan& board, const Node& node, int hero, int reach, int values) {
+    void append(const DevicePlan& board, int reach, int values, bool showdown, float payoff) {
         auto job = board.job;
         job.reach = reach;
         job.values = values;
-        job.showdown = node.kind == Kind::Showdown;
-        job.payoff = hero && !job.showdown ? -node.payoff : node.payoff;
+        job.showdown = showdown;
+        job.payoff = payoff;
         if (batches.empty() || !batches.back().try_append(jobs, board, job)) {
             batches.push_back({jobs.size()});
             batches.back().try_append(jobs, board, job);
@@ -63,6 +65,7 @@ struct Leaves {
 struct Schedule {
     std::span<const Node> nodes;
     BoardPlans& boards;
+    std::optional<BitsetPlan> bitsets;
     std::deque<Level> levels;
     std::vector<ChanceLink> links;
     std::vector<unsigned> parents;
@@ -74,6 +77,11 @@ struct Schedule {
     Schedule(std::span<const Node> nodes, BoardPlans& boards, const Deals& root,
              const Runouts* runouts)
         : nodes(nodes), boards(boards) {
+        if (BitsetPlan::preferred(root, runouts))
+            bitsets.emplace();
+        else
+            boards.preload(root, runouts);
+
         Reaches reach{};
         for (int p : {0, 1}) {
             reach[p] = {allocate(reaches, root.initial[p].size()), -1};
@@ -103,8 +111,15 @@ struct Schedule {
             throw std::logic_error("Only decisions can consume mapped river reaches");
 
         if (node.kind == Kind::Fold || node.kind == Kind::Showdown) {
-            for (int p : {0, 1})
-                leaves[p].append(boards.get(&board, p), node, p, reach[1 - p].first, value[p]);
+            const bool showdown = node.kind == Kind::Showdown;
+            for (int p : {0, 1}) {
+                const int opponent = reach[1 - p].first;
+                const float payoff = p && !showdown ? -node.payoff : node.payoff;
+                if (bitsets)
+                    bitsets->append(board, p, opponent, value[p], showdown, payoff);
+                else
+                    leaves[p].append(boards.get(&board, p), opponent, value[p], showdown, payoff);
+            }
             return;
         }
 
@@ -238,6 +253,7 @@ struct GpuTraversal::Impl {
     CUfunction evaluate = module.kernel("evaluate");
 
     BoardPlans boards;
+    std::optional<BitsetTerminals> bitsets;
     std::vector<DeviceLevel> levels;
     Table<ChanceLink> links;
     Table<unsigned> parents;
@@ -250,7 +266,6 @@ struct GpuTraversal::Impl {
     Impl(std::span<const Node> nodes, const Deals& deals, const Runouts* cards, size_t cells,
          SolveStats& stats)
         : stats(stats), regrets(index(cells)), sums(cells), policy(cells) {
-        boards.preload(deals, cards);
         Schedule schedule(nodes, boards, deals, cards);
         levels.resize(schedule.levels.size());
         links.upload(schedule.links);
@@ -270,10 +285,17 @@ struct GpuTraversal::Impl {
             }
         }
 
+        if (schedule.bitsets) {
+            bitsets.emplace(module, *schedule.bitsets);
+            bytes += bitsets->bytes();
+        }
+
         size_t prefixes = 0;
         std::vector<float> initial;
         for (int p : {0, 1}) {
             initial.insert(initial.end(), deals.initial[p].begin(), deals.initial[p].end());
+            if (bitsets) continue;
+
             auto& leaves = schedule.leaves[p];
             jobs[p].upload(leaves.jobs);
             showdowns[p] = leaves.showdowns;
@@ -287,9 +309,9 @@ struct GpuTraversal::Impl {
 
         reach = std::make_unique<Buffer<float>>(schedule.reaches);
         values = std::make_unique<Buffer<float>>(std::ranges::max(schedule.values));
-        prefix = std::make_unique<Buffer<float>>(prefixes);
+        if (prefixes) prefix = std::make_unique<Buffer<float>>(prefixes);
         stats.gpu_bytes = bytes + regrets.bytes + sums.bytes + policy.bytes + reach->bytes +
-                          values->bytes + prefix->bytes;
+                          values->bytes + (prefix ? prefix->bytes : 0);
 
         regrets.clear();
         sums.clear();
@@ -304,14 +326,10 @@ struct GpuTraversal::Impl {
             level.deals.run_rows(deal, level.deal_width, reach->address, maps);
         }
 
-        for (const auto& batch : batches[hero]) {
-            const auto start = jobs[hero].at(batch.first);
-            launch_rows(scan, batch.scan_width, batch.scans, start, reach->address,
-                        prefix->address);
-            stats.gpu_scans += batch.scans;
-            launch_rows(evaluate, batch.hands, batch.count, start, prefix->address,
-                        values->address);
-        }
+        if (bitsets)
+            bitsets->run(hero, reach->address, values->address, stats);
+        else
+            evaluate_prefixes(hero);
 
         for (auto it = levels.rbegin(); it != levels.rend(); ++it) {
             const auto& rows = it->chance[hero];
@@ -322,6 +340,18 @@ struct GpuTraversal::Impl {
                                    values->address, regrets.address, sums.address, positive,
                                    negative, weight, clamp, maps);
         }
+    }
+
+    void evaluate_prefixes(int hero) {
+        for (const auto& batch : batches[hero]) {
+            const auto start = jobs[hero].at(batch.first);
+            launch_rows(scan, batch.scan_width, batch.scans, start, reach->address,
+                        prefix->address);
+            stats.gpu_scans += batch.scans;
+            launch_rows(evaluate, batch.hands, batch.count, start, prefix->address,
+                        values->address);
+        }
+
         stats.gpu_batches += batches[hero].size();
         stats.gpu_showdowns += showdowns[hero];
         stats.gpu_pairs += pairs[hero];

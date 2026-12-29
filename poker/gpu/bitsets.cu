@@ -1,0 +1,83 @@
+// Evaluate weighted PLO6 folds and showdowns in groups of 32 opponent hands.
+
+__device__ unsigned lower_bits(int count) {
+    if (count <= 0) return 0;
+    if (count >= 32) return ~0u;
+    return (1u << count) - 1;
+}
+
+// Four consecutive opponents have 16 possible compatible subsets. All
+// hero hands in this block share the same weighted sums for each subset.
+__device__ void subset_sums(float* sums, const float* reach, int first, int opponents) {
+    float weight[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+        weight[i] = first + i < opponents ? reach[first + i] : 0;
+
+    #pragma unroll
+    for (int mask = 0; mask < 16; mask++) {
+        const float low = (mask & 1 ? weight[0] : 0) + (mask & 2 ? weight[1] : 0);
+        const float high = (mask & 4 ? weight[2] : 0) + (mask & 8 ? weight[3] : 0);
+        sums[mask] = low + high;
+    }
+}
+
+extern "C" __global__ void evaluate_bitsets(const BitsetJob* jobs, const BitsetHand* hands,
+                                            const unsigned* masks, const float* reaches,
+                                            float* values) {
+    const auto& job = jobs[blockIdx.y];
+    if (blockIdx.x * blockDim.x >= job.hands) return;
+
+    // Even the inactive lanes of a partial block must help build the
+    // table and participate in both barriers before reusing its storage.
+    const int h = blockIdx.x * blockDim.x + threadIdx.x;
+    const auto hand = hands[job.first_hand + (h < job.hands ? h : 0)];
+    __shared__ float sums[128 * 16];
+    float mass = 0;
+    float profit = 0;
+
+    for (int tile = 0; tile < job.opponents; tile += 512) {
+        if (threadIdx.x < 128)
+            subset_sums(sums + threadIdx.x * 16, reaches + job.reach, tile + threadIdx.x * 4,
+                        job.opponents);
+        __syncthreads();
+
+        if (h < job.hands) {
+            for (int base = tile; base < min(job.opponents, tile + 512); base += 32) {
+                unsigned valid = ~0u;
+                #pragma unroll
+                for (int k = 0; k < 6; k++)
+                    valid &= ~masks[job.masks + hand.cards[k] * job.words + base / 32];
+
+                const unsigned wins = lower_bits(hand.weaker - base);
+                const unsigned losses = ~lower_bits(hand.weaker_or_tied - base);
+                const float* table = sums + (base - tile) / 4 * 16;
+
+                #pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const int shift = 4 * i;
+                    const unsigned subset = (valid >> shift) & 15u;
+                    const float weight = table[16 * i + subset];
+                    mass += weight;
+                    if (job.showdown_values < 0) continue;
+
+                    // Only groups straddling a rank boundary need a
+                    // second lookup. Tied hands contribute zero.
+                    const int j = base + shift;
+                    if (j + 4 <= hand.weaker)
+                        profit += weight;
+                    else if (j >= hand.weaker_or_tied)
+                        profit -= weight;
+                    else if (j < hand.weaker || j + 4 > hand.weaker_or_tied)
+                        profit += table[16 * i + (subset & (wins >> shift))] -
+                                  table[16 * i + (subset & (losses >> shift))];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (h >= job.hands) return;
+    if (job.showdown_values >= 0) values[job.showdown_values + h] = job.payoff * profit;
+    if (job.fold_values >= 0) values[job.fold_values + h] = job.fold_payoff * mass;
+}

@@ -102,7 +102,7 @@ copies the surviving hands' reaches for the showdown scan. River
 probabilities still weight the values on the way back to the turn.
 See [first-decision fusion measurements](benchmark/gpu/PROFILE.md#first-river-decisions).
 
-Both modes share a blocker scan when consecutive leaves in a batch have
+With prefix sums, both modes share a scan when consecutive leaves in a batch have
 the same board and opponent reach. For example, when hero faces a river
 bet, folding and calling both use the opponent's betting range. For each
 hero hand the call already looks up the total compatible weight needed by
@@ -113,6 +113,25 @@ With `--stats`, `gpu_pairs` counts the fold/call pairs evaluated together.
 The number of evaluation rows is `gpu_folds + gpu_showdowns - gpu_pairs`.
 `gpu_scans` counts the scans that produced the prefix sums for those rows.
 See [the turn benchmarks](benchmark/gpu/PROFILE.md#sharing-fold-and-call-queries).
+
+### Automatic PLO6 bitsets
+
+For PLO6 turns, `--gpu-traversal` chooses one blocker method for both
+players before training. A card bitset marks every opponent hand containing
+that card. Combining the six bitsets for a hero hand identifies the blocked
+opponents. The GPU sums the remaining opponents' actual reach weights,
+including fractional weights, and can still evaluate a fold and call together.
+
+The [selector](gpu/bitsets.cpp) favours bitsets when the ranges share many
+card subsets. It keeps prefix scans if both ranges have fewer than 32 hands
+or if any board groups multiple hands into one reach column. PLO4, PLO5,
+flop starts, river starts and `--gpu-terminals` also keep prefix scans.
+
+Use `--stats` to check which method ran. A positive `gpu_bitsets` counts
+rows evaluated with bitsets and `gpu_scans` will be zero. Both methods
+enumerate every legal river. They add weights in a different FP32 order,
+so strategies and the checkpoint that meets a target can differ. See the
+[measurements and comparison commands](benchmark/gpu/PROFILE.md#selective-plo6-bitsets).
 
 ## Benchmarks and verification
 

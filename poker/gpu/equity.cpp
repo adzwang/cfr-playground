@@ -98,7 +98,24 @@ struct GpuEquity::Impl {
         }
     }
 
-    void batch(std::span<const EquitySpot> spots, std::span<EquityResult> results) {
+    void download_ranks(std::span<const EquitySpot> spots, std::span<FlopRanks::Table> tables) {
+        // One transfer for the whole device batch. Its rows are in game,
+        // seat and physical hand order, including hands with zero deal mass.
+        static_assert(sizeof(FlopRanks::Row) == runout_count * sizeof(HandRank));
+        std::vector<FlopRanks::Row> rows(host_hands.size());
+        gpu::check(cuMemcpyDtoH(rows.data(), ranks.address, rows.size() * sizeof(FlopRanks::Row)));
+        auto first = rows.begin();
+        for (size_t i = 0; i < spots.size(); ++i) {
+            for (int p : {0, 1}) {
+                auto end = first + spots[i].ranges[p].size();
+                tables[i][p].assign(first, end);
+                first = end;
+            }
+        }
+    }
+
+    void batch(std::span<const EquitySpot> spots, std::span<EquityResult> results,
+               std::span<FlopRanks::Table> tables) {
         std::vector<std::optional<Prepared>> prepared(spots.size());
         workers.run(spots.size(),
                     [&](size_t, size_t i) { prepared[i].emplace(spots[i].flop, spots[i].ranges); });
@@ -127,6 +144,7 @@ struct GpuEquity::Impl {
         }
 
         evaluate_matches();
+        if (!tables.empty()) download_ranks(spots, tables);
         workers.run(spots.size(), [&](size_t, size_t i) {
             const auto slice = std::span(scores).subspan(offsets[i], offsets[i + 1] - offsets[i]);
             results[i] = aggregate(spots[i].ranges, slice);
@@ -150,16 +168,21 @@ GpuEquity::~GpuEquity() {
     }
 }
 
-std::vector<EquityResult> GpuEquity::evaluate(std::span<const EquitySpot> spots) {
+std::vector<EquityResult> GpuEquity::evaluate(std::span<const EquitySpot> spots,
+                                              std::span<FlopRanks::Table> tables) {
     if (impl->owner != std::this_thread::get_id())
         throw std::logic_error("Use GPU equity on its creating thread");
+
+    if (!tables.empty() && tables.size() != spots.size())
+        throw std::invalid_argument("Expected one rank table per equity spot");
 
     SolverKernels kernels;
     std::vector<EquityResult> result(spots.size());
     size_t first = 0;
     while (!spots.empty()) {
         const auto count = batch_size(spots);
-        impl->batch(spots.first(count), std::span(result).subspan(first, count));
+        impl->batch(spots.first(count), std::span(result).subspan(first, count),
+                    tables.empty() ? tables : tables.subspan(first, count));
         spots = spots.subspan(count);
         first += count;
     }

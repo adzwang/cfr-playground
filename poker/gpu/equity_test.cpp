@@ -63,10 +63,17 @@ TEST(GpuEquity, MixedBatchesRestoreContextAndKeepNoOldResults) {
         std::vector<plo::EquitySpot> many;
         for (int i = 0; i < 131; ++i)
             many.push_back(examples[i % examples.size()]);
-        const auto result = evaluator.evaluate(many);
+        std::vector<plo::FlopRanks::Table> tables(many.size());
+        EXPECT_THROW(evaluator.evaluate(examples, tables), std::invalid_argument);
+        const auto result = evaluator.evaluate(many, tables);
         ASSERT_EQ(result.size(), many.size());
-        for (size_t i = 0; i < many.size(); ++i)
+        std::vector<plo::FlopRanks::Table> reference;
+        for (const auto& spot : examples)
+            reference.push_back(plo::FlopRanks(spot.flop, spot.ranges).rows);
+        for (size_t i = 0; i < many.size(); ++i) {
             check_rows(result[i], expected[i % expected.size()]);
+            ASSERT_EQ(tables[i], reference[i % reference.size()]) << "spot " << i;
+        }
 
         many.resize(1);
         many[0].ranges[0] = many[0].ranges[1];

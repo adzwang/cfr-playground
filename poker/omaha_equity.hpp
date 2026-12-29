@@ -2,7 +2,7 @@
 
 #pragma once
 
-#include "omaha.hpp"
+#include "omaha_ranks.hpp"
 
 #include <memory>
 
@@ -24,6 +24,12 @@ struct FlopEquity {
 
 using EquityResult = std::array<std::vector<FlopEquity>, 2>;
 
+// Each of the nine categories contributes its frequency and the sum of
+// its normalized leading ranks divided by the number of legal draws.
+// These describe the hand alone, before conditioning on an opponent.
+using RankFeatures = std::array<double, 18>;
+RankFeatures rank_features(const FlopRanks::Row& ranks);
+
 struct EquitySpot {
     std::string flop;
     std::array<Range, 2> ranges;
@@ -40,7 +46,10 @@ public:
     GpuEquity(const GpuEquity&) = delete;
     GpuEquity& operator=(const GpuEquity&) = delete;
 
-    std::vector<EquityResult> evaluate(std::span<const EquitySpot> spots);
+    // Optionally return the existing rank rows, one table per spot. With
+    // an empty span the ranks stay on the device.
+    std::vector<EquityResult> evaluate(std::span<const EquitySpot> spots,
+                                       std::span<FlopRanks::Table> tables = {});
 
 private:
     struct Impl;
@@ -49,6 +58,7 @@ private:
 
 // Each seat's results follow parse_range order. Dead hands have zero mass.
 // This compares all compatible hand pairs. The CFR solver only needs the rank cache.
-EquityResult flop_equity(std::string_view flop, const std::array<Range, 2>& ranges);
+EquityResult flop_equity(std::string_view flop, const std::array<Range, 2>& ranges,
+                         FlopRanks::Table* ranks = nullptr);
 
 }  // namespace river::plo

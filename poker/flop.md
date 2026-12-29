@@ -149,6 +149,48 @@ range sizes for a fixed deck. The CPU streams pair results into per-hand
 totals. The CFR solver uses only the cached ranks and its existing blocker
 sweeps.
 
+### Rank inputs for a flop value network
+
+The equity tool can return the showdown ranks it already computed.
+The default CSV columns stay unchanged. Choose one extra output on
+either backend, including in a persistent stream.
+
+* `--rank-tables` adds 1,176 integer columns. Enumerate off-flop card
+  IDs in ascending order, with the smaller ID first and the larger ID in
+  the inner loop. Zero marks a draw containing a private card. The same
+  column represents the same draw for every hand on this flop.
+* `--rank-features` adds 18 inputs. The first nine are frequencies of
+  high card through straight flush. The next nine sum `(leading rank − 2) / 12`
+  within each category and divide by the total legal draw count. A pair
+  uses its pair rank, a flush its highest card, and a wheel uses five.
+  The inputs are invariant to suit renaming and runout order.
+
+These describe the hand against the remaining deck before conditioning
+on the opponent. For PLO6 a hand has 903 possible draws on the flop.
+A known opposing hand reduces this to 666. The original equity columns
+continue to account for the weighted opponent range and card removal.
+
+In C++, pass a `FlopRanks::Table*` to `flop_equity` or a span of tables
+to `GpuEquity::evaluate`, then call `rank_features(table[seat][hand])`.
+Requesting tables on CUDA transfers the ranks once per device batch.
+With the default options the table stays on the GPU.
+
+For a PyTorch model with raw rank rows already in memory, the following
+produces the same inputs as the compact CSV. Keep ranks as integers
+until after pooling. Exclude padded hands from the training loss.
+
+```python
+from poker.equity.rank_inputs import rank_features
+import torch
+
+# ranks has shape [batch, hands, 1176], equity has shape [batch, hands, features].
+inputs = torch.cat([equity, rank_features(ranks)], dim=-1)
+```
+
+After building `//poker:equity`, run
+`python3 -B -m unittest poker.equity.test_rank_inputs` with PyTorch installed
+to compare the two formats. The C++ solver has no PyTorch dependency.
+
 ## Persistent GPU equity
 
 For repeated training batches, build the CUDA version and keep one process

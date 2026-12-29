@@ -5,6 +5,8 @@
 #include "omaha_ranks.hpp"
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <numeric>
 #include <stdexcept>
 
 namespace {
@@ -75,6 +77,44 @@ TEST(FlopRanks, AceCanBeLowInAStraightFlush) {
               evaluate_five({parse_card("As"), parse_card("2s"), parse_card("3s"), parse_card("4s"),
                              parse_card("5s")}));
     EXPECT_GT(cache.rows[0][0][column], cache.rows[1][0][column]);
+}
+
+TEST(FlopEquity, RankFeaturesExcludeBlockedDrawsAndDecodeTheLeadingRank) {
+    plo::FlopRanks::Row row{};
+    EXPECT_THROW(plo::rank_features(row), std::invalid_argument);
+
+    row[0] = evaluate_five(
+        {parse_card("As"), parse_card("2s"), parse_card("3s"), parse_card("4s"), parse_card("5s")});
+    row[1] = evaluate_five(
+        {parse_card("8s"), parse_card("8h"), parse_card("Ad"), parse_card("Kh"), parse_card("2c")});
+    row[2] = evaluate_five(
+        {parse_card("As"), parse_card("Ah"), parse_card("8d"), parse_card("Kh"), parse_card("2c")});
+    const auto features = plo::rank_features(row);
+    EXPECT_DOUBLE_EQ(features[8], 1.0 / 3);
+    EXPECT_DOUBLE_EQ(features[1], 2.0 / 3);
+    EXPECT_DOUBLE_EQ(features[9 + 8], 3.0 / 36);   // Five-high straight flush
+    EXPECT_DOUBLE_EQ(features[9 + 1], 18.0 / 36);  // Pair of eights and pair of aces
+    std::ranges::reverse(row);
+    EXPECT_EQ(plo::rank_features(row), features);
+}
+
+TEST(FlopEquity, OptionalRankTablesPreserveThePhysicalHandOrder) {
+    plo::FlopRanks::Table exported;
+    for (auto game : {Game::PLO4, Game::PLO5, Game::PLO6}) {
+        const auto hands = sample(game, "Qc7s8c");
+        const auto result = plo::flop_equity("Qc7s8c", hands, &exported);
+        EXPECT_EQ(exported, plo::FlopRanks("Qc7s8c", hands).rows);
+        const int remaining = 49 - plo::hole_count(game);
+        for (int p : {0, 1}) {
+            ASSERT_EQ(exported[p].size(), result[p].size());
+            for (const auto& row : exported[p]) {
+                EXPECT_EQ(std::ranges::count_if(row, [](int r) { return r != 0; }),
+                          remaining * (remaining - 1) / 2);
+                const auto x = plo::rank_features(row);
+                EXPECT_NEAR(std::accumulate(x.begin(), x.begin() + 9, 0.), 1., 1e-12);
+            }
+        }
+    }
 }
 
 TEST(FlopEquity, WeightsBlockersAndBothTurnOrders) {

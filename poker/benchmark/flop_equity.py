@@ -103,12 +103,19 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--compare-gpu", action="store_true",
                         help="Compare warm CPU and CUDA requests in persistent processes")
+    ranks = parser.add_mutually_exclusive_group()
+    ranks.add_argument("--rank-features", action="store_true", help="Include 18 rank summaries")
+    ranks.add_argument("--rank-tables", action="store_true", help="Include all 1176 rank columns")
     args = parser.parse_args()
     if min(args.games, args.repeat) < 1 or not 1 <= args.width <= 1024:
         parser.error("Use at least one game and repeat, and 1 to 1024 hands per seat")
 
     inputs = "".join(games(args.games, args.width, args.cards)).encode()
     command = [args.binary.resolve(), f"--game=plo{args.cards}", f"--threads={args.threads}"]
+    if args.rank_features:
+        command.append("--rank-features")
+    if args.rank_tables:
+        command.append("--rank-tables")
     if args.compare_gpu:
         compare_workers(command, inputs, args)
         return

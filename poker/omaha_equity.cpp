@@ -152,9 +152,35 @@ EquityResult reduce(const std::array<Range, 2>& ranges, auto scores) {
 
 }  // namespace
 
-EquityResult flop_equity(std::string_view flop, const std::array<Range, 2>& ranges) {
-    const FlopRanks table(flop, ranges);
-    return reduce(ranges, [&](size_t i, size_t j) { return compare(table, i, j); });
+RankFeatures rank_features(const FlopRanks::Row& ranks) {
+    // The packed hand rank sorts correctly, but distances between packed
+    // values have no poker meaning. Decode the category and leading rank.
+    RankFeatures result{};
+    int count = 0;
+    for (const auto rank : ranks) {
+        if (!rank) continue;
+        const int category = rank >> 20;
+        const int high = (rank >> 16) & 15;
+        if (category < 0 || category > 8 || high < 2 || high > 14)
+            throw std::invalid_argument("Invalid Omaha showdown rank");
+        result[category]++;
+        result[9 + category] += high - 2;
+        count++;
+    }
+    if (!count) throw std::invalid_argument("No legal Omaha runouts");
+    for (size_t i = 0; i < 9; ++i) {
+        result[i] /= count;
+        result[i + 9] /= 12 * count;
+    }
+    return result;
+}
+
+EquityResult flop_equity(std::string_view flop, const std::array<Range, 2>& ranges,
+                         FlopRanks::Table* ranks) {
+    FlopRanks table(flop, ranges);
+    auto result = reduce(ranges, [&](size_t i, size_t j) { return compare(table, i, j); });
+    if (ranks) *ranks = std::move(table.rows);
+    return result;
 }
 
 EquityResult equity::aggregate(const std::array<Range, 2>& ranges, std::span<const Counts> scores) {
@@ -176,7 +202,8 @@ GpuEquity::GpuEquity(size_t) {
 
 GpuEquity::~GpuEquity() = default;
 
-std::vector<EquityResult> GpuEquity::evaluate(std::span<const EquitySpot>) {
+std::vector<EquityResult> GpuEquity::evaluate(std::span<const EquitySpot>,
+                                              std::span<FlopRanks::Table>) {
     throw std::logic_error("GPU equity unavailable");
 }
 #endif

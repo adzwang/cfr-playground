@@ -53,7 +53,6 @@ cc_library(
         "omaha_equity.cpp",
         "omaha_range.cpp",
         "omaha_ranks.cpp",
-        "omaha_ranks.hpp",
         "omaha_symmetry.cpp",
         "omaha_symmetry.hpp",
         "omaha_turn.cpp",
@@ -87,6 +86,7 @@ cc_library(
     hdrs = [
         "omaha.hpp",
         "omaha_equity.hpp",
+        "omaha_ranks.hpp",
         "showdown.hpp",
         "solver.hpp",
     ],

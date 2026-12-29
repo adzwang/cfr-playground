@@ -38,15 +38,20 @@ iteration updates OOP and then IP across their entire ranges.
 | `--interval=100` | Check every 100 iterations when a target or progress reporting is enabled. |
 | `--progress` | Write iteration count, exploitability as a percentage of the pot and elapsed seconds to stderr. |
 | `--summary` | Skip constructing and printing the strategy tables. |
-| `--algorithm=cfr+` | Default. Clip cumulative regrets at zero after each update. |
+| `--algorithm=dcfr` | Default. Discount positive and negative regrets with exponents 1.5 and 0, and use quadratic averaging. |
+| `--algorithm=cfr+` | Clip cumulative regrets at zero after each update. |
 | `--algorithm=cfr` | Retain signed cumulative regrets and match on the positive part. |
-| `--algorithm=dcfr` | Discount positive and negative regrets with exponents 1.5 and 0, and use quadratic averaging. |
 | `--delay=100` | Train through iteration 100 before accumulating averages or checking convergence. Default 0. |
-| `--linear` | Weight CFR or CFR+ averages by iteration since the delay. Default is uniform across iterations. |
+| `--linear` | Weight CFR or CFR+ averages by iteration since the delay. On its own this selects CFR+. Explicit DCFR rejects this flag. |
 
 All three algorithms use alternating updates and weight the average policy
-by each hand's own reach. The C++ API accepts a `SolveConfig` with an
-optional `on_progress` callback. The integer overload still runs a fixed
+by each hand's own reach. DCFR also weights each iteration by the square
+of its number since the delay. CFR and CFR+ give iterations equal weight
+unless linear averaging is enabled. In C++, set the algorithm to CFR or
+CFR+ explicitly when using `linear_averaging`.
+
+The C++ API accepts a `SolveConfig` with an optional `on_progress`
+callback. The integer overload still runs a fixed
 number of iterations. `Result::exploitability` and `Progress::exploitability`
 are in chips.
 
@@ -130,6 +135,8 @@ including fractional weights, and can still evaluate a fold and call together.
 For each group of 32 opponents, the GPU checks whether any reach weight
 is nonzero. If all 32 are zero, every hero hand can skip that group.
 This test uses the current action history and has no minimum weight cutoff.
+See the [time and memory measurements](benchmark/gpu/PROFILE.md#recomputing-action-probabilities-and-skipping-empty-groups)
+for skipping empty groups and recomputing action probabilities.
 
 The [selector](gpu/bitsets.cpp) favours bitsets when the ranges share many
 card subsets. It keeps prefix scans if both ranges have fewer than 32 hands

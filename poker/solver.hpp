@@ -99,9 +99,9 @@ struct SolveConfig {
     IterationCount max_iterations = 10000;
     std::optional<double> target_exploitability;  // Fraction of the starting pot
     IterationCount evaluation_interval = 100;
-    Algorithm algorithm = Algorithm::CFRPlus;
+    Algorithm algorithm = Algorithm::DCFR;
     IterationCount averaging_delay = 0;
-    bool linear_averaging = false;
+    bool linear_averaging = false;  // CFR and CFR+ only. DCFR uses quadratic weights.
     bool collect_strategies = true;
     std::function<void(const Progress&)> on_progress;
     size_t threads = 1;              // Includes the caller. Flop and turn can split after a check.

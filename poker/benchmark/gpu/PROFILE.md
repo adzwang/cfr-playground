@@ -553,3 +553,58 @@ python3 -B "$compare" /tmp/river-before --compare-bitsets --target 0.001 --inter
     --iterations 500 --repeat 2 --cases turn6-overlap-deep turn6-apart-deep turn6-monotone-deep \
     > /tmp/bitsets-extra.csv
 ```
+
+## Recomputing action probabilities and skipping empty groups
+
+In full GPU traversal, each decision keeps cumulative regrets and strategy
+sums. A thread handles all actions for one hand. It can reconstruct the
+probability of each action from the original regret and the sum of positive
+regrets before applying the update. Removing the temporary probability
+array saves four bytes per hand and action at every decision.
+
+On the PLO6 bitset path, eight lanes check four opponent reaches each.
+They share the result across all hero hands in the block. When all 32
+weights are zero, the heroes skip the card masks and lookups. A warp
+with 128 zero weights also skips building the subset tables. A mixed
+group keeps the original summation order.
+
+### Time to 0.1% of pot on an RTX 3060
+
+We compared against `f681213`, which already selected bitsets for these
+PLO6 cases. The [turn fixtures](../omaha_cases.py) start with 100 in
+the pot and 800 behind, half-pot and pot turn openings, 3× and maximum
+raises, and pot river openings. Both builds used FP32 DCFR, exact chance
+and CPU best responses every 50 iterations. The loop includes those
+checks. Process time also includes startup, setup, final EV and teardown.
+Times are medians of four pairs with alternating order. All full-precision
+summaries, including the stopping iteration, EV and gap, were identical.
+
+| Case | Iterations | Loop ms before → after | Saved ms (%) | Process ms before → after | Saved ms (%) | GPU MiB saved | Gap in chips |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| turn4-deep | 100 | 452.25 → 433.74 | 18.52 (4.1%) | 883.17 → 873.26 | 9.91 (1.1%) | 25.12 | 0.09470 |
+| turn5-deep | 100 | 760.25 → 733.28 | 26.97 (3.5%) | 1,248.87 → 1,216.91 | 31.96 (2.6%) | 30.87 | 0.08866 |
+| turn6-deep | 100 | 602.31 → 380.52 | 221.78 (36.8%) | 994.04 → 770.99 | 223.05 (22.4%) | 22.75 | 0.06551 |
+| turn6-monotone-deep | 300 | 1,733.57 → 1,175.15 | 558.42 (32.2%) | 2,121.53 → 1,560.94 | 560.59 (26.4%) | 22.23 | 0.07275 |
+| turn6-weighted-deep | 100 | 594.24 → 384.06 | 210.18 (35.4%) | 969.90 → 762.23 | 207.67 (21.4%) | 22.75 | 0.06924 |
+
+Only probability reconstruction applies to PLO4 and PLO5. Both changes
+apply to PLO6 here. In a separate 12-iteration check, the standard
+raise menu in `turn4-deep-raises` saved 109.54 MiB. That case and
+`flop4`, `flop5`, `flop6` and `plo6` also matched the old summaries.
+
+The algorithm matters independently of these kernel timings. At 100
+iterations on the first three cases, the former uniform CFR+ default
+gave gaps of 5.1721, 5.1514 and 5.1217 chips. The new DCFR default
+gave 0.0947, 0.0887 and 0.0655 chips, identical to explicit DCFR
+before the changes.
+
+To repeat the timing comparison, save the CUDA binary from `f681213`
+as `/tmp/river-before`. The comparison script requests DCFR explicitly.
+
+```sh
+bazel build --config=cuda //poker:river
+python3 -B poker/benchmark/gpu/compare_traversal.py /tmp/river-before \
+    --target 0.001 --interval 50 --iterations 500 --repeat 4 \
+    --cases turn4-deep turn5-deep turn6-deep turn6-weighted-deep turn6-monotone-deep \
+    > /tmp/gpu-turn.csv
+```

@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 
 using river::Game;
@@ -118,6 +119,7 @@ int main(int argc, char** argv) try {
 
     std::string_view bet_sizes = "standard";
     river::SolveConfig config;
+    std::optional<river::Algorithm> algorithm;
     bool progress = false;
     bool count_only = false;
     bool full_precision = false;
@@ -144,7 +146,8 @@ int main(int argc, char** argv) try {
                    "--target=0.001 (fraction of pot) --interval=100 --progress --summary\n"
                    "--gpu-terminals (CUDA build, Omaha FP32, one CPU worker)\n"
                    "--gpu-traversal (CUDA build, exact Omaha FP32, CPU threads for evaluation)\n"
-                   "--algorithm=cfr+|cfr|dcfr --delay=0 --linear\n"
+                   "--algorithm=dcfr|cfr+|cfr (default dcfr) --delay=0\n"
+                   "--linear (CFR or CFR+ only, selects CFR+ if --algorithm is omitted)\n"
                    "Omaha accepts 3 to 5 board cards. --turn-bets and --river-bets take "
                    "pot|standard|25,50,100\n"
                    "Later bets are percentages of the new pot. --sample-rivers --seed=1\n";
@@ -213,17 +216,24 @@ int main(int argc, char** argv) try {
         } else if (arg.starts_with("--delay=")) {
             config.averaging_delay = number(arg.substr(8));
         } else if (arg == "--algorithm=cfr") {
-            config.algorithm = river::Algorithm::CFR;
+            algorithm = river::Algorithm::CFR;
         } else if (arg == "--algorithm=dcfr") {
-            config.algorithm = river::Algorithm::DCFR;
+            algorithm = river::Algorithm::DCFR;
         } else if (arg == "--algorithm=cfr+") {
-            config.algorithm = river::Algorithm::CFRPlus;
+            algorithm = river::Algorithm::CFRPlus;
         } else if (arg.starts_with("--")) {
             throw std::invalid_argument("Unknown option: " + std::string(arg));
         } else {
             args.push_back(arg);
         }
     }
+
+    // Preserve the original --linear shorthand and honour explicit algorithms
+    // regardless of where --linear appears on the command line.
+    if (algorithm)
+        config.algorithm = *algorithm;
+    else if (config.linear_averaging)
+        config.algorithm = river::Algorithm::CFRPlus;
 
     if (count_only) {
         if (spot.game == Game::NLH || args.size() != 2) {

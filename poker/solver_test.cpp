@@ -117,6 +117,21 @@ TEST(Holdem, RangeClasses) {
     EXPECT_THROW(parse_range("AcAdAhAs2c", "AA"), std::invalid_argument);
 }
 
+TEST(Training, DefaultsToDiscountedCfr) {
+    const Spot spot{board, {"QsQh", "AsAh,JsJh"}, 100, 100, {100}};
+    SolveConfig config;
+    EXPECT_EQ(config.algorithm, Algorithm::DCFR);
+    config.max_iterations = 20;
+    config.algorithm = Algorithm::DCFR;
+    const auto explicit_dcfr = solve(spot, config);
+    const auto implicit = solve(spot, config.max_iterations);
+    EXPECT_EQ(implicit.oop_ev, explicit_dcfr.oop_ev);
+    EXPECT_EQ(implicit.exploitability, explicit_dcfr.exploitability);
+
+    config.linear_averaging = true;
+    EXPECT_THROW(solve(spot, config), std::invalid_argument);
+}
+
 TEST(Training, DelayedLinearAverage) {
     Spot spot{board, {"QsQh", "AsAh,JsJh"}, 100, 100, {100}};
 
@@ -125,6 +140,7 @@ TEST(Training, DelayedLinearAverage) {
     auto check_frequency = [&](int iterations, int delay) {
         SolveConfig config;
         config.max_iterations = iterations;
+        config.algorithm = Algorithm::CFRPlus;
         config.averaging_delay = delay;
         config.linear_averaging = true;
 
@@ -159,6 +175,7 @@ TEST(Training, Convergence) {
     config.target_exploitability = 0;
     config.averaging_delay = 120;
     config.max_iterations = 225;
+    config.algorithm = Algorithm::CFRPlus;
     config.linear_averaging = true;
     samples.clear();
 

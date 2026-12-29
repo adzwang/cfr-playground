@@ -7,6 +7,19 @@
 namespace {
 using namespace river::plo;
 
+TEST(ScanLayout, CompactIndicesCoverBothSignedPrefixesAndUnsignedColumns) {
+    ScanLayout layout;
+    std::array<BlockerList, 2> lists{{{32766}, {1}}};
+    layout.build(lists);
+    EXPECT_TRUE(layout.fits_compact_indices(65536));
+    EXPECT_FALSE(layout.fits_compact_indices(65537));
+
+    // Both lists fit individually, but the last prefix slot is one-based.
+    lists[1].count++;
+    layout.build(lists);
+    EXPECT_FALSE(layout.fits_compact_indices(1));
+}
+
 TEST(ScanLayout, InterleavesOnlyEqualLengthsAndPacksPartialWarps) {
     // Empty lists still have a subset ID but need no GPU descriptor.
     std::vector<BlockerList> lists{{13}, {2}, {0}, {1}, {2}, {12}, {2}};

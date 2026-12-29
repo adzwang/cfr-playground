@@ -331,3 +331,50 @@ python3 -B "$compare" /tmp/river-before --iterations 160 --repeat 4 \
 python3 -B "$compare" /tmp/river-before --iterations 12 --repeat 2 \
     --cases turn4-deep-sizes turn4-deep-raises > /tmp/deep-stress.csv
 ```
+
+## Compressing blocker indices
+
+Both GPU modes choose an index width for each board and player. With at
+most 32,767 prefix slots and 65,536 opponent reach columns, one query takes
+6 bytes and each column takes 2 bytes. Larger plans keep the original
+12-byte queries and 4-byte columns. Slots use signed one-based indices
+for addition and subtraction. Columns use unsigned zero-based indices.
+A single batch can mix both formats. All reach weights, sums and payoffs
+retain their original precision.
+
+The baseline already combined fold and call queries. Each build ran the
+same deep cases described above with a 0.1% pot target and checks every
+50 iterations. Six alternating pairs per game ran separately from the
+test suite. The wider weighted case used four pairs. GPU MiB counts
+explicit device allocations. A negative saving means the run took longer.
+
+| Case | Iterations | Loop ms before → after | Saved ms (%) | Process ms before → after | Saved ms (%) | GPU MiB after | Saved MiB (%) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| turn4-deep | 100 | 494.59 → 485.46 | 9.13 (1.85%) | 1,012.22 → 1,058.69 | −46.47 (−4.59%) | 180.33 | 2.32 (1.27%) |
+| turn5-deep | 100 | 867.36 → 816.22 | 51.14 (5.90%) | 1,491.69 → 1,468.81 | 22.89 (1.53%) | 218.99 | 5.03 (2.25%) |
+| turn6-deep | 100 | 800.59 → 772.40 | 28.19 (3.52%) | 1,398.33 → 1,413.76 | −15.43 (−1.10%) | 168.10 | 5.64 (3.25%) |
+| turn4-weighted-deep | 150 | 6,310.07 → 6,316.15 | −6.07 (−0.10%) | 7,483.50 → 7,536.27 | −52.76 (−0.71%) | 750.42 | 2.06 (0.27%) |
+| turn4-deep-sizes | 200 | 5,791.56 → 5,705.86 | 85.70 (1.48%) | 6,724.32 → 6,648.16 | 76.16 (1.13%) | 1,019.92 | 2.32 (0.23%) |
+| turn4-deep-raises | 150 | 4,102.62 → 4,126.73 | −24.11 (−0.59%) | 5,168.62 → 5,198.22 | −29.61 (−0.57%) | 823.67 | 0.37 (0.05%) |
+
+The first three cases used compact indices for every board. The weighted
+case used them for only 7 of 98 board and player combinations. Its largest
+plan needed 41,544 slots. That explains the smaller reduction in device
+storage. The training loop got faster in the first three cases. Including
+process startup, only PLO5 was faster among those three.
+
+The final two rows use the larger menus described above. Each has one
+pair of runs, so treat those times as estimates of solve cost. All cases
+returned identical full-precision EV and exploitability summaries across
+builds. To repeat, save the CUDA binary from `75e7f92` as `/tmp/river-before`,
+then build the updated solver.
+
+```sh
+compare=poker/benchmark/gpu/compare_traversal.py
+python3 -B "$compare" /tmp/river-before --iterations 1000 --repeat 6 --target 0.001 --interval 50 \
+    --cases turn4-deep turn5-deep turn6-deep > /tmp/compact-deep.csv
+python3 -B "$compare" /tmp/river-before --iterations 500 --repeat 4 --target 0.001 --interval 50 \
+    --cases turn4-weighted-deep > /tmp/compact-weighted.csv
+python3 -B "$compare" /tmp/river-before --iterations 400 --repeat 1 --target 0.001 --interval 50 \
+    --cases turn4-deep-sizes turn4-deep-raises > /tmp/compact-menus.csv
+```

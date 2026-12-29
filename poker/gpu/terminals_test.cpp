@@ -23,6 +23,9 @@ TEST(Gpu, BlockerQueriesMatchDoubleSweeps) {
          {Spot{"AcKd8c7h2c", {"rundown&ss", "AA&ds"}, 100, 400, {100}, {}, Game::PLO4},
           Spot{"AcKc8c7c2c", {"AKQJ9&ds", "QJT98&ds"}, 100, 400, {100}, {}, Game::PLO5},
           Spot{"AcKc8c7c2c", {"AKQJ95&ts", "QJT986&ts"}, 100, 400, {100}, {}, Game::PLO6},
+          // Both players need more than 32,767 prefix slots here. Exercise
+          // the wide path between compact jobs within the same CUDA launch.
+          Spot{"AcKd8c7h2c", {"rundown&ss", "rundown&ts"}, 100, 400, {100}, {}, Game::PLO6},
           Spot{"AcKd8c7h2c", {"QsJhTh9h", "QdJsTs9s"}, 100, 400, {100}, {}, Game::PLO4}}) {
         boards.emplace_back(spot, SolveConfig{.suit_isomorphism = true});
     }
@@ -64,10 +67,11 @@ TEST(Gpu, BlockerQueriesMatchDoubleSweeps) {
         batch.end();
     }
     EXPECT_EQ(stats.gpu_batches, 2u);
-    EXPECT_EQ(stats.gpu_scans, 24u);  // Each fold shares a scan with the following showdown.
-    EXPECT_EQ(stats.gpu_pairs, 24u);
-    EXPECT_EQ(stats.gpu_showdowns, 24u);
-    EXPECT_EQ(stats.gpu_folds, 24u);
+    const auto pairs = 2 * boards.size() * 3;  // Two seats and three reach vectors per board.
+    EXPECT_EQ(stats.gpu_scans, pairs);
+    EXPECT_EQ(stats.gpu_pairs, pairs);
+    EXPECT_EQ(stats.gpu_showdowns, pairs);
+    EXPECT_EQ(stats.gpu_folds, pairs);
 }
 
 TEST(Gpu, StreamedScansRespectChangedWeightsBoardsAndBatchBoundaries) {

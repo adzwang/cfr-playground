@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 
 namespace river::plo {
 
@@ -131,6 +132,29 @@ CUdeviceptr append(std::vector<T>& rows, const std::vector<T>& data) {
     return start;
 }
 
+// One upload can contain boards of both widths. Keep each array aligned
+// even when a 32-bit table follows an odd number of 16-bit entries.
+template <typename T>
+size_t append_indices(std::vector<std::byte>& bytes, const std::vector<T>& data, bool compact,
+                      auto narrow) {
+    using Small = decltype(narrow(data.front()));
+    const auto alignment = compact ? alignof(Small) : alignof(T);
+    const auto start = (bytes.size() + alignment - 1) / alignment * alignment;
+    bytes.resize(start + data.size() * (compact ? sizeof(Small) : sizeof(T)));
+    auto* out = bytes.data() + start;
+
+    if (compact) {
+        for (const auto& item : data) {
+            const Small value = narrow(item);
+            std::memcpy(out, &value, sizeof(value));
+            out += sizeof(value);
+        }
+    } else {
+        std::memcpy(out, data.data(), data.size() * sizeof(T));
+    }
+    return start;
+}
+
 struct Location {
     DevicePlan* plan;
     CUdeviceptr segments, columns, rows, queries;
@@ -140,32 +164,29 @@ struct Location {
 
 void BoardPlans::upload(std::span<const Deals* const> boards, int hero) {
     std::vector<Segment> lists;
-    std::vector<int> hands;
     std::vector<QueryRow> ranges;
-    std::vector<Query> lookups;
+    std::vector<std::byte> packed;
     std::vector<Location> pending;
 
     auto flush = [&] {
         if (pending.empty()) return;
         const auto& a = segments.emplace_back(lists);
-        const auto& b = columns.emplace_back(hands);
-        const auto& c = rows.emplace_back(ranges);
-        const auto& d = queries.emplace_back(lookups);
-        allocated += a.bytes + b.bytes + c.bytes + d.bytes;
+        const auto& b = rows.emplace_back(ranges);
+        const auto& data = indices.emplace_back(packed);
+        allocated += a.bytes + b.bytes + data.bytes;
 
         for (const auto& entry : pending) {
             auto& job = entry.plan->job;
             job.segments = reinterpret_cast<const Segment*>(a.address + entry.segments);
-            job.columns = reinterpret_cast<const int*>(b.address + entry.columns);
-            job.rows = reinterpret_cast<const QueryRow*>(c.address + entry.rows);
-            job.queries = reinterpret_cast<const Query*>(d.address + entry.queries);
+            job.rows = reinterpret_cast<const QueryRow*>(b.address + entry.rows);
+            job.columns = reinterpret_cast<const void*>(data.address + entry.columns);
+            job.queries = reinterpret_cast<const void*>(data.address + entry.queries);
         }
 
         pending.clear();
         lists.clear();
-        hands.clear();
         ranges.clear();
-        lookups.clear();
+        packed.clear();
     };
 
     for (const auto* board : boards) {
@@ -179,12 +200,20 @@ void BoardPlans::upload(std::span<const Deals* const> boards, int hero) {
         device.job.lists = int(plan.scans.segments.size());
         device.job.hands = int(plan.rows.size());
         device.prefix_count = plan.columns.size();
-        pending.push_back({&device, append(lists, plan.scans.segments), append(hands, plan.columns),
-                           append(ranges, plan.rows), append(lookups, plan.queries)});
+        const bool compact = plan.scans.fits_compact_indices(board->initial[1 - hero].size());
+        device.job.compact = compact;
+        const auto columns = append_indices(packed, plan.columns, compact, [](int column) {
+            return static_cast<unsigned short>(column);
+        });
+        const auto queries = append_indices(packed, plan.queries, compact, [](Query q) {
+            return CompactQuery{short(q.weaker), short(q.weaker_or_tied), short(q.total)};
+        });
+        pending.push_back({&device, append(lists, plan.scans.segments), columns,
+                           append(ranges, plan.rows), queries});
 
         // Limit staging memory even when one board has a very wide range.
-        const size_t bytes = lists.size() * sizeof(Segment) + lookups.size() * sizeof(Query) +
-                             hands.size() * sizeof(int) + ranges.size() * sizeof(QueryRow);
+        const size_t bytes =
+            lists.size() * sizeof(Segment) + ranges.size() * sizeof(QueryRow) + packed.size();
         if (bytes >= 16 * 1024 * 1024) flush();
     }
     flush();

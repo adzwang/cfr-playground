@@ -21,11 +21,16 @@ static_assert(sizeof(Segment) == 2 * sizeof(int), "Keep scan descriptors at two 
 
 // Signed, one-based indices into a terminal's inclusive prefix sums.
 // Zero denotes an empty interval. Odd subsets subtract and even subsets add.
-struct Query {
-    int weaker;
-    int weaker_or_tied;
-    int total;
+template <typename Index>
+struct BlockerQuery {
+    Index weaker;
+    Index weaker_or_tied;
+    Index total;
 };
+
+using Query = BlockerQuery<int>;
+using CompactQuery = BlockerQuery<short>;
+static_assert(sizeof(CompactQuery) == 6, "Store three signed 16-bit prefix indices");
 
 // A warp reads the same lookup for adjacent hero hands. The final warp
 // uses only its active lanes. One hand has at most 64 lookups in PLO6.
@@ -37,9 +42,11 @@ struct QueryRow {
 
 struct Job {
     const Segment* segments;
-    const int* columns;
+    // Each job uses either unsigned short columns and CompactQuery,
+    // or int columns and Query. The whole CUDA block uses the same width.
+    const void* columns;
     const QueryRow* rows;
-    const Query* queries;
+    const void* queries;
     int short_lists;
     int lists;
     int hands;
@@ -47,7 +54,8 @@ struct Job {
     int prefix;
     int values;
     float payoff;
-    int showdown;
+    unsigned short showdown;
+    unsigned short compact;
     // A showdown can also produce a fold at a separate output offset.
     int fold_values;  // -1 when there is no second output
     float fold_payoff;

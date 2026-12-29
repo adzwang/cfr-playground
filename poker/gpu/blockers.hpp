@@ -7,6 +7,7 @@
 #include "layout.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <deque>
 #include <unordered_map>
 
@@ -28,9 +29,8 @@ class BoardPlans {
     // Store many small boards in each allocation. Jobs point into these
     // buffers for the lifetime of the solve.
     std::deque<gpu::Buffer<Segment>> segments;
-    std::deque<gpu::Buffer<int>> columns;
     std::deque<gpu::Buffer<QueryRow>> rows;
-    std::deque<gpu::Buffer<Query>> queries;
+    std::deque<gpu::Buffer<std::byte>> indices;
     size_t allocated = 0;
     void upload(std::span<const Deals* const> boards, int hero);
 

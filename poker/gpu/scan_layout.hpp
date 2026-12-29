@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -28,6 +29,13 @@ struct ScanLayout {
     std::vector<Segment> segments;
     int short_lists = 0;
     int entries = 0;
+
+    // Prefix indices are signed and one-based. Reach columns are unsigned
+    // and zero-based. Both bounds apply to one board and one opponent.
+    bool fits_compact_indices(size_t reach_columns) const {
+        return entries <= std::numeric_limits<short>::max() &&
+               reach_columns <= size_t(std::numeric_limits<unsigned short>::max()) + 1;
+    }
 
     // Each short list gets one thread. Group by length so neighbouring
     // threads do the same number of additions and read adjacent columns.

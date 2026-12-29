@@ -32,6 +32,25 @@ using Query = BlockerQuery<int>;
 using CompactQuery = BlockerQuery<short>;
 static_assert(sizeof(CompactQuery) == 6, "Store three signed 16-bit prefix indices");
 
+// All three boundaries refer to one inclusion/exclusion term. Its sign is
+// shared, so three 21-bit magnitudes and one sign bit fit in a single load.
+struct PackedQuery {
+    unsigned long long bits;
+    static constexpr int limit = (1 << 21) - 1;
+
+#ifdef __CUDACC__
+    __device__
+#endif
+        Query unpack() const {
+        const int sign = bits >> 63 ? -1 : 1;
+        return {sign * int((bits >> 42) & limit), sign * int((bits >> 21) & limit),
+                sign * int(bits & limit)};
+    }
+};
+static_assert(sizeof(PackedQuery) == 8, "Store a packed query in one 64-bit word");
+
+enum class QueryFormat : unsigned short { Compact, Packed, Wide };
+
 // A warp reads the same lookup for adjacent hero hands. The final warp
 // uses only its active lanes. One hand has at most 64 lookups in PLO6.
 struct QueryRow {
@@ -42,8 +61,7 @@ struct QueryRow {
 
 struct Job {
     const Segment* segments;
-    // Each job uses either unsigned short columns and CompactQuery,
-    // or int columns and Query. The whole CUDA block uses the same width.
+    // Compact and packed queries use 16-bit reach columns. Wide uses int.
     const void* columns;
     const QueryRow* rows;
     const void* queries;
@@ -55,10 +73,12 @@ struct Job {
     int values;
     float payoff;
     unsigned short showdown;
-    unsigned short compact;
+    QueryFormat format;
     // A showdown can also produce a fold at a separate output offset.
     int fold_values;  // -1 when there is no second output
     float fold_payoff;
+    int opponents;  // Reach columns after any suit grouping
+    int live;       // Recomputed for each pass of the full traversal
 };
 
 // In PLO6 each set bit represents one physical opponent hand. These

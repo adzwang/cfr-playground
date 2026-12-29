@@ -32,9 +32,9 @@ __device__ void subset_sums(unsigned* active, float* sums, const float* reach, i
     }
 }
 
-extern "C" __global__ void evaluate_bitsets(const BitsetJob* jobs, const BitsetHand* hands,
-                                            const unsigned* masks, const float* reaches,
-                                            float* values) {
+template <bool GroupRanks>
+__device__ void bitset_rows(const BitsetJob* jobs, const BitsetHand* hands,
+                            const unsigned* masks, const float* reaches, float* values) {
     const auto& job = jobs[blockIdx.y];
     if (blockIdx.x * blockDim.x >= job.hands) return;
 
@@ -62,9 +62,36 @@ extern "C" __global__ void evaluate_bitsets(const BitsetJob* jobs, const BitsetH
                 for (int k = 0; k < 6; k++)
                     valid &= ~masks[job.masks + hand.cards[k] * job.words + base / 32];
 
+                const float* table = sums + (base - tile) / 4 * 16;
+                if (GroupRanks) {
+                    if (job.fold_values >= 0) {
+                        #pragma unroll
+                        for (int i = 0; i < 8; i++)
+                            mass += table[16 * i + ((valid >> (4 * i)) & 15u)];
+                    }
+                    if (job.showdown_values < 0) continue;
+
+                    // All surviving hands have the same sign for this word.
+                    if (base + 32 <= hand.weaker || base >= hand.weaker_or_tied) {
+                        const float sign = base >= hand.weaker_or_tied ? -1.0f : 1.0f;
+                        #pragma unroll
+                        for (int i = 0; i < 8; i++)
+                            profit += sign * table[16 * i + ((valid >> (4 * i)) & 15u)];
+                        continue;
+                    }
+                    if (base >= hand.weaker && base + 32 <= hand.weaker_or_tied) continue;
+
+                    const unsigned wins = valid & lower_bits(hand.weaker - base);
+                    const unsigned losses = valid & ~lower_bits(hand.weaker_or_tied - base);
+                    #pragma unroll
+                    for (int i = 0; i < 8; i++)
+                        profit += table[16 * i + ((wins >> (4 * i)) & 15u)] -
+                                  table[16 * i + ((losses >> (4 * i)) & 15u)];
+                    continue;
+                }
+
                 const unsigned wins = lower_bits(hand.weaker - base);
                 const unsigned losses = ~lower_bits(hand.weaker_or_tied - base);
-                const float* table = sums + (base - tile) / 4 * 16;
 
                 #pragma unroll
                 for (int i = 0; i < 8; i++) {
@@ -93,4 +120,16 @@ extern "C" __global__ void evaluate_bitsets(const BitsetJob* jobs, const BitsetH
     if (h >= job.hands) return;
     if (job.showdown_values >= 0) values[job.showdown_values + h] = job.payoff * profit;
     if (job.fold_values >= 0) values[job.fold_values + h] = job.fold_payoff * mass;
+}
+
+extern "C" __global__ void evaluate_bitsets(const BitsetJob* jobs, const BitsetHand* hands,
+                                            const unsigned* masks, const float* reaches,
+                                            float* values) {
+    bitset_rows<false>(jobs, hands, masks, reaches, values);
+}
+
+extern "C" __global__ void evaluate_rank_words(const BitsetJob* jobs, const BitsetHand* hands,
+                                            const unsigned* masks, const float* reaches,
+                                            float* values) {
+    bitset_rows<true>(jobs, hands, masks, reaches, values);
 }

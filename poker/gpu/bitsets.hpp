@@ -29,6 +29,7 @@ struct BitsetPlan {
     std::vector<BitsetHand> hands;
 
     void append(const Deals& board, int hero, int reach, int values, bool showdown, float payoff);
+    bool prefer_rank_groups() const;
 
 private:
     std::array<std::unordered_map<const Deals*, BitsetJob>, 2> boards;
@@ -36,6 +37,7 @@ private:
 };
 
 class BitsetTerminals {
+    bool grouped_ranks;
     CUfunction evaluate;
     gpu::Buffer<unsigned> masks;
     gpu::Buffer<BitsetHand> hands;

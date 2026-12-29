@@ -35,18 +35,26 @@ iteration updates OOP and then IP across their entire ranges.
 | Option | Effect |
 | --- | --- |
 | `--target=0.001` | Stop once the mean best-response gain meets the target. Omit for fixed iterations. |
-| `--interval=100` | Check every 100 iterations when a target or progress reporting is enabled. |
+| `--interval=N` | Check every N iterations. Defaults to 10 with GPU screening and 100 otherwise. |
 | `--progress` | Write iteration count, exploitability as a percentage of the pot and elapsed seconds to stderr. |
 | `--summary` | Skip constructing and printing the strategy tables. |
-| `--algorithm=dcfr` | Default. Discount positive and negative regrets with exponents 1.5 and 0, and use quadratic averaging. |
+| `--algorithm=dcfr` | Default. Discount positive and negative regrets with exponents 1.5 and 0. |
+| `--gamma=6` | DCFR averaging exponent. Use 2 to reproduce the earlier quadratic average, 1 for linear or 0 for uniform. |
 | `--algorithm=cfr+` | Clip cumulative regrets at zero after each update. |
 | `--algorithm=cfr` | Retain signed cumulative regrets and match on the positive part. |
 | `--delay=100` | Train through iteration 100 before accumulating averages or checking convergence. Default 0. |
 | `--linear` | Weight CFR or CFR+ averages by iteration since the delay. On its own this selects CFR+. Explicit DCFR rejects this flag. |
 
 All three algorithms use alternating updates and weight the average policy
-by each hand's own reach. DCFR also weights each iteration by the square
-of its number since the delay. CFR and CFR+ give iterations equal weight
+by each hand's own reach. In DCFR the additional weight is
+`(iteration - delay)^gamma` after the delay and zero during it.
+Changing gamma affects the average strategy and stopping time. It leaves
+the regret updates unchanged. Set `SolveConfig::averaging_exponent` in C++.
+For long runs the solver scales all weights by the same power of two
+to keep the sums finite. It rejects negative, nonfinite or excessively
+large exponents for the selected precision and iteration limit.
+
+CFR and CFR+ give iterations equal weight
 unless linear averaging is enabled. In C++, set the algorithm to CFR or
 CFR+ explicitly when using `linear_averaging`.
 
@@ -87,9 +95,50 @@ Both modes support suit grouping and dense reach.
   worker traversing the tree. When solving from the turn it supports river sampling.
 * `--gpu-traversal` keeps regret matching, reach propagation, chance,
   terminals and regret and strategy updates on the GPU. It enumerates every
-  public card or suit representative. At checkpoints the CPU downloads the
-  strategy sums. Here `--threads` controls CPU evaluation, subject to the
+  public card or suit representative. Here `--threads` controls CPU evaluation, subject to the
   number of available subtrees.
+
+### Repeating the same spot with different settings
+
+Pass a list of DCFR exponents to train independent strategies on one game tree.
+
+```sh
+bazel-bin/poker/river --game=plo4 AcKd8c7h 'AKQJ,AKQT,AKJT,AQJT' 'QJT9,JT98,T987,9876' \
+    100 800 50,100 500 click,3x,max --gpu-traversal --threads=12 \
+    --target=0.001 --gamma=2,4,6 --stats --summary
+```
+
+In C++, `solve_gpu_sweep(spot, configs)` returns one result per configuration
+in order. All runs must use full GPU traversal with the same thread count,
+suit grouping, strategy export and memory settings. They can vary the
+algorithm, averaging, iteration limit and stopping criteria.
+
+The sweep builds and uploads the game once. Each run starts with zero
+regrets, zero strategy sums and the original ranges. `gpu_plan_reused=1`
+marks runs after the first. The workspaces are released at the end of the
+call. Use `--summary` to avoid retaining every exported strategy in RAM.
+
+### GPU exploitability screening
+
+With `--gpu-traversal --target=0.001`, the GPU estimates exploitability
+every ten iterations by default. It normalises the accumulated strategies,
+propagates reach once and computes each player's best response. Only the
+two vectors of root values are downloaded for that estimate.
+
+In a 100-chip pot the CPU checks any estimate at or below 0.101 chips
+against the actual target of 0.100 chips. The extra 0.001 chips are an
+empirical margin. A GPU overestimate can delay stopping. The CPU always
+verifies success, nonfinite estimates and the final iteration using double
+precision on the trained strategy. Fixed-iteration solves without a target
+or progress callback only evaluate at the end.
+
+`--no-gpu-screening` or `SolveConfig::gpu_screening = false` selects CPU
+checks at every checkpoint. Requesting `--progress` or setting `on_progress`
+also does this so the reported values stay CPU-verified. Set `--interval`
+explicitly to compare the two paths at the same frequency. With `--stats`,
+`gpu_checks` counts estimates and `cpu_checks` counts verified checks.
+
+### GPU memory and reach propagation
 
 The full traversal stores rows for the expanded game on the device. Each board
 shares its blocker tables across histories. The CPU builds a temporary schedule
@@ -122,7 +171,15 @@ rebuilds the sums for every player pass.
 
 With `--stats`, `gpu_pairs` counts the fold/call pairs evaluated together.
 The number of evaluation rows is `gpu_folds + gpu_showdowns - gpu_pairs`.
-`gpu_scans` counts the scans that produced the prefix sums for those rows.
+`gpu_scans` counts scheduled prefix rows. In full traversal, a warp checks
+each opponent range before scanning it. If every reach is exactly zero,
+the GPU skips that scan and writes zero to both outputs of a paired job.
+
+On long lists a warp computes two 32-entry prefix sums together, then
+adds the carry in order. The three signed indices for each blocker query
+take six bytes through 32,767 slots and eight bytes through 2,097,151
+slots. The latter stores one shared sign and three 21-bit magnitudes.
+Larger lists or more than 65,536 reach columns use 32-bit indices.
 See [the turn benchmarks](benchmark/gpu/PROFILE.md#sharing-fold-and-call-queries).
 
 ### Automatic PLO6 bitsets
@@ -142,6 +199,12 @@ The [selector](gpu/bitsets.cpp) favours bitsets when the ranges share many
 card subsets. It keeps prefix scans if both ranges have fewer than 32 hands
 or if any board groups multiple hands into one reach column. PLO4, PLO5,
 flop starts, river starts and `--gpu-terminals` also keep prefix scans.
+
+For wide ranges with many ties, the GPU can compare a group of 32
+opponents at once. Whole groups of ties contribute zero at showdown.
+Folds still use their compatible weight. The solver sets `gpu_rank_groups=1`
+when the mean river range has at least 1,024 hands and at least 60% of
+opponent groups tie with the hero hand. These cutoffs are empirical.
 
 Use `--stats` to check which method ran. A positive `gpu_bitsets` counts
 rows evaluated with bitsets and `gpu_scans` will be zero. Both methods

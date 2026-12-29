@@ -11,13 +11,29 @@ TEST(ScanLayout, CompactIndicesCoverBothSignedPrefixesAndUnsignedColumns) {
     ScanLayout layout;
     std::array<BlockerList, 2> lists{{{32766}, {1}}};
     layout.build(lists);
-    EXPECT_TRUE(layout.fits_compact_indices(65536));
-    EXPECT_FALSE(layout.fits_compact_indices(65537));
+    EXPECT_EQ(layout.query_format(65536), QueryFormat::Compact);
+    EXPECT_EQ(layout.query_format(65537), QueryFormat::Wide);
 
     // Both lists fit individually, but the last prefix slot is one-based.
     lists[1].count++;
     layout.build(lists);
-    EXPECT_FALSE(layout.fits_compact_indices(1));
+    EXPECT_EQ(layout.query_format(1), QueryFormat::Packed);
+    layout.entries = PackedQuery::limit;
+    EXPECT_EQ(layout.query_format(65536), QueryFormat::Packed);
+    EXPECT_EQ(layout.query_format(65537), QueryFormat::Wide);
+    layout.entries++;
+    EXPECT_EQ(layout.query_format(1), QueryFormat::Wide);
+}
+
+TEST(ScanLayout, PackedIndicesShareOneSignEvenWhenBoundariesAreZero) {
+    constexpr int last = PackedQuery::limit;
+    for (Query query : {Query{0, 0, -last}, Query{0, -32768, -last}, Query{1, 32768, last},
+                        Query{-last, -last, -last}, Query{last, last, last}}) {
+        auto decoded = pack_query(query).unpack();
+        EXPECT_EQ(decoded.weaker, query.weaker);
+        EXPECT_EQ(decoded.weaker_or_tied, query.weaker_or_tied);
+        EXPECT_EQ(decoded.total, query.total);
+    }
 }
 
 TEST(ScanLayout, InterleavesOnlyEqualLengthsAndPacksPartialWarps) {

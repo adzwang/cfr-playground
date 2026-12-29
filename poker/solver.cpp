@@ -306,6 +306,33 @@ struct DecisionWorkspace {
     }
 };
 
+// The largest possible sum of iteration weights is bounded by N^(gamma+1).
+// Scale every contribution by the same power of two when a long solve would
+// approach overflow. Leave headroom for suit multiplicities and rounding.
+template <typename Real>
+int average_shift(const SolveConfig& config) {
+    if (config.algorithm != Algorithm::DCFR) return 0;
+
+    const auto rounds = config.max_iterations - config.averaging_delay;
+    const double bits = (config.averaging_exponent + 1) * std::log2(rounds);
+    constexpr int available = std::numeric_limits<Real>::max_exponent - 8;
+    const double shift = std::max(0.0, std::ceil(bits) - available);
+    if (shift > 1 - std::numeric_limits<Real>::min_exponent)
+        throw std::invalid_argument(
+            "DCFR exponent too large for this iteration limit and precision");
+    return static_cast<int>(shift);
+}
+
+template <typename Real>
+Real iteration_weight(const SolveConfig& config, IterationCount iteration, int shift) {
+    const auto age = iteration - config.averaging_delay;
+    if (age <= 0) return 0;
+    if (config.algorithm != Algorithm::DCFR) return config.linear_averaging ? age : 1;
+
+    if (shift) return std::exp2(config.averaging_exponent * std::log2(age) - shift);
+    return std::pow(age, config.averaging_exponent);
+}
+
 template <typename Real>
 struct Update {
     Algorithm algorithm;
@@ -313,20 +340,15 @@ struct Update {
     Real positive_discount = 1;
     Real negative_discount = 1;
 
-    Update(const SolveConfig& config, IterationCount iteration) : algorithm(config.algorithm) {
-        const Real age = std::max(0, iteration - config.averaging_delay);
-        average_weight = config.linear_averaging ? age : Real(age > 0);
-
+    Update(Algorithm algorithm, IterationCount iteration, Real weight)
+        : algorithm(algorithm), average_weight(weight) {
         if (algorithm == Algorithm::DCFR) {
-            // DCFR(1.5, 0, 2). Apply the previous round's discount before
-            // adding this round's regret. Quadratic weights give the same
-            // normalised average as discounting the running strategy sum.
+            // Apply the previous round's discount before adding the new regret.
             const Real previous = iteration - 1;
             const Real factor = previous * std::sqrt(previous);
 
             positive_discount = factor / (factor + 1);
             negative_discount = Real{0.5};
-            average_weight = age * age;
         }
     }
 };
@@ -1084,12 +1106,20 @@ struct Traversal {
     }
 };
 
+// Callers provide one output slot per configuration. A normal solve uses
+// a single stack slot and needs no heap allocation for the surrounding batch.
+struct TrainingRuns {
+    std::span<const SolveConfig> configs;
+    std::span<Result> results;
+};
+
 template <typename Real, typename GameDeals>
-Result train_as(const Spot& spot, const SolveConfig& config, const Node& root,
-                const TraversalPlan& plan, const GameDeals& deals,
-                std::chrono::steady_clock::time_point start, size_t overhead) {
+void train_as(const Spot& spot, TrainingRuns runs, const Node& root, const TraversalPlan& plan,
+              const GameDeals& deals, std::chrono::steady_clock::time_point start,
+              size_t overhead) {
     using Clock = std::chrono::steady_clock;
 
+    const auto& config = runs.configs.front();
     std::unique_ptr<plo::Runouts> runouts;
     if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
         if (spot.street() != Street::River)
@@ -1133,7 +1163,10 @@ Result train_as(const Spot& spot, const SolveConfig& config, const Node& root,
             result.stats.canonical_board = spot.board;
     }
 
-    if (config.estimate_only) return result;
+    if (config.estimate_only) {
+        runs.results.front() = std::move(result);
+        return;
+    }
     if constexpr (std::is_same_v<GameDeals, plo::Deals>)
         check_memory(result.stats.estimated_bytes, config);
 
@@ -1162,80 +1195,110 @@ Result train_as(const Spot& spot, const SolveConfig& config, const Node& root,
             return separate.emplace(deals, runouts.get(), execution, storage, pool, plan);
     }();
 
-    std::mt19937 generator(config.seed);
-    const auto training_start = Clock::now();
-    const bool monitor = config.target_exploitability.has_value() || config.on_progress;
-
-    while (result.iterations < config.max_iterations) {
-        result.iterations++;
-        Update<Real> update(config, result.iterations);
-
-        if (config.sample_rivers) {
-            // Use the same public sample for both players and every history.
-            // Discount river regrets in visit time. Average in global time.
-            std::uniform_int_distribution<size_t> draw(0, visits.size() - 1);
-            tree.sample = draw(generator);
-            tree.sampled_update.emplace(config, ++visits[*tree.sample]);
-            tree.sampled_update->average_weight = update.average_weight;
+    // All runs share the tree and workspaces. Keep result.stats at the
+    // same address because both CUDA backends hold a reference to it.
+    const auto layout = result.stats;
+    for (size_t i = 0; i < runs.configs.size(); i++) {
+        const auto& run = runs.configs[i];
+        if (i != 0) {
+            start = Clock::now();
+            result = {};
+            result.stats = layout;
+            result.stats.gpu_plan_reused = true;
+#ifdef POKER_CUDA
+            if constexpr (std::is_same_v<Real, float>) resident->reset();
+#endif
         }
+
+        const int shift = average_shift<Real>(run);
+        std::mt19937 generator(run.seed);
+        const auto training_start = Clock::now();
+        const bool monitor = run.target_exploitability.has_value() || run.on_progress;
+        // A progress callback promises a CPU-verified value at every checkpoint.
+        const bool screen =
+            run.gpu_traversal && run.gpu_screening && run.target_exploitability && !run.on_progress;
+        const auto interval = run.evaluation_interval.value_or(screen ? 10 : 100);
+
+        while (result.iterations < run.max_iterations) {
+            result.iterations++;
+            const Real weight = iteration_weight<Real>(run, result.iterations, shift);
+            Update<Real> update(run.algorithm, result.iterations, weight);
+
+            if (run.sample_rivers) {
+                // Use the same public sample for both players and every history.
+                // Discount river regrets in visit time. Average in global time.
+                std::uniform_int_distribution<size_t> draw(0, visits.size() - 1);
+                tree.sample = draw(generator);
+                tree.sampled_update.emplace(run.algorithm, ++visits[*tree.sample], weight);
+            }
 
 #ifdef POKER_CUDA
-        if (resident) {
-            resident->iteration(update.positive_discount, update.negative_discount,
-                                update.average_weight, config.algorithm == Algorithm::CFRPlus);
-        } else
+            if (resident) {
+                resident->iteration(update.positive_discount, update.negative_discount,
+                                    update.average_weight, run.algorithm == Algorithm::CFRPlus);
+            } else
 #endif
-        {
-            for (Player player : {OOP, IP})
-                tree.traverse(player, Mode::Train, &update);
-        }
+            {
+                for (Player player : {OOP, IP})
+                    tree.traverse(player, Mode::Train, &update);
+            }
 
-        if (result.iterations <= config.averaging_delay) continue;
+            if (result.iterations <= run.averaging_delay) continue;
 
-        const bool checkpoint = monitor && result.iterations % config.evaluation_interval == 0;
+            const bool checkpoint = monitor && result.iterations % interval == 0;
 
-        if (!checkpoint && result.iterations < config.max_iterations) continue;
+            if (!checkpoint && result.iterations < run.max_iterations) continue;
 
 #ifdef POKER_CUDA
-        // Best response, EV and export always read the full average policy on the CPU.
-        if constexpr (std::is_same_v<Real, float>) {
-            if (resident) resident->download(storage.strategy_sum);
-        }
+            if constexpr (std::is_same_v<GameDeals, plo::Deals> && std::is_same_v<Real, float>) {
+                if (screen && result.iterations < run.max_iterations) {
+                    // The cushion is empirical. Only the CPU may accept a solution.
+                    constexpr double margin = 0.00001;
+                    const double cutoff = (*run.target_exploitability + margin) * spot.pot;
+                    const double estimate = resident->estimate_exploitability(deals);
+                    result.stats.gpu_checks++;
+                    if (std::isfinite(estimate) && estimate > cutoff) continue;
+                }
+                if (resident) resident->download(storage.strategy_sum);
+            }
 #endif
-        const double oop_response = evaluator.evaluate(OOP, Mode::BestResponse);
-        const double ip_response = evaluator.evaluate(IP, Mode::BestResponse);
-        result.exploitability = std::max(0.0, (oop_response + ip_response) / 2);
+            result.stats.cpu_checks++;
+            const double oop_response = evaluator.evaluate(OOP, Mode::BestResponse);
+            const double ip_response = evaluator.evaluate(IP, Mode::BestResponse);
+            result.exploitability = std::max(0.0, (oop_response + ip_response) / 2);
 
-        if (config.on_progress) {
-            const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
-            config.on_progress({result.iterations, result.exploitability, seconds});
+            if (run.on_progress) {
+                const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
+                run.on_progress({result.iterations, result.exploitability, seconds});
+            }
+
+            if (run.target_exploitability &&
+                result.exploitability <= *run.target_exploitability * spot.pot) {
+                result.target_reached = true;
+                break;
+            }
         }
 
-        if (config.target_exploitability &&
-            result.exploitability <= *config.target_exploitability * spot.pot) {
-            result.target_reached = true;
-            break;
+        result.stats.iteration_seconds =
+            std::chrono::duration<double>(Clock::now() - training_start).count();
+        result.oop_ev = spot.pot / 2.0 + evaluator.evaluate(OOP, Mode::Average);
+        if (run.collect_strategies) {
+            evaluator.collect(root, execution.nodes.front(), "root", result, tree.deals);
         }
-    }
 
-    result.stats.iteration_seconds =
-        std::chrono::duration<double>(Clock::now() - training_start).count();
-    result.oop_ev = spot.pot / 2.0 + evaluator.evaluate(OOP, Mode::Average);
-    if (config.collect_strategies) {
-        evaluator.collect(root, execution.nodes.front(), "root", result, tree.deals);
+        runs.results[i] = std::move(result);
     }
-
-    return result;
 }
 
 template <typename GameDeals>
-Result train(const Spot& spot, const SolveConfig& config, const Node& root,
-             const TraversalPlan& plan, const GameDeals& deals,
-             std::chrono::steady_clock::time_point start, size_t overhead = 0) {
+void train(const Spot& spot, TrainingRuns runs, const Node& root, const TraversalPlan& plan,
+           const GameDeals& deals, std::chrono::steady_clock::time_point start,
+           size_t overhead = 0) {
     if constexpr (std::is_same_v<GameDeals, plo::Deals>) {
-        if (config.fp32) return train_as<float>(spot, config, root, plan, deals, start, overhead);
+        if (runs.configs.front().fp32)
+            return train_as<float>(spot, runs, root, plan, deals, start, overhead);
     }
-    return train_as<double>(spot, config, root, plan, deals, start, overhead);
+    return train_as<double>(spot, runs, root, plan, deals, start, overhead);
 }
 
 }  // namespace
@@ -1262,8 +1325,7 @@ struct Batch {
     std::vector<plo::SuitMapping> mappings;
 };
 
-Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& mapping,
-                 Batch* batch) {
+void validate_config(const Spot& spot, const SolveConfig& config) {
     if (config.gpu_terminals || config.gpu_traversal) {
 #ifndef POKER_CUDA
         throw std::invalid_argument(
@@ -1284,8 +1346,8 @@ Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& 
 
     if (config.threads == 0) throw std::invalid_argument("Expected at least one thread");
 
-    if (config.evaluation_interval <= 0 || config.averaging_delay < 0 ||
-        config.averaging_delay >= config.max_iterations) {
+    if ((config.evaluation_interval && *config.evaluation_interval <= 0) ||
+        config.averaging_delay < 0 || config.averaging_delay >= config.max_iterations) {
         throw std::invalid_argument(
             "Expected a positive interval and a delay shorter than the solve");
     }
@@ -1296,12 +1358,21 @@ Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& 
     }
 
     if (config.algorithm == Algorithm::DCFR && config.linear_averaging) {
-        throw std::invalid_argument("DCFR uses quadratic averaging");
+        throw std::invalid_argument("Use --gamma=1 for linear DCFR averaging");
     }
+
+    if (!std::isfinite(config.averaging_exponent) || config.averaging_exponent < 0)
+        throw std::invalid_argument("Expected a finite, nonnegative averaging exponent");
 
     if (config.max_iterations <= 0 || spot.pot <= 0 || spot.stack <= 0) {
         throw std::invalid_argument("Expected positive iterations, pot and stack");
     }
+
+    // Check the weight scale before allocating the game or starting any run.
+    if (config.fp32)
+        average_shift<float>(config);
+    else
+        average_shift<double>(config);
 
     if (spot.street() == Street::River && spot.bets.empty()) {
         throw std::invalid_argument("Expected at least one river bet");
@@ -1342,18 +1413,24 @@ Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& 
             throw std::invalid_argument("Expected click, a raise multiple of at least 2x or max");
         }
     }
+}
 
+void solve_runs(const Spot& spot, TrainingRuns runs, plo::SuitMapping& mapping,
+                Batch* batch = nullptr) {
+    for (const auto& run : runs.configs)
+        validate_config(spot, run);
+    const auto& config = runs.configs.front();
     const auto start = std::chrono::steady_clock::now();
     const auto root = betting::build(spot, config);
     const TraversalPlan plan(root, spot.street(), config.threads);
 
     if (spot.game == Game::NLH) {
-        return train(spot, config, root, plan, Deals(spot, config), start);
+        return train(spot, runs, root, plan, Deals(spot, config), start);
     }
 
     auto [ranges, overhead] = prepare_ranges(spot, config, root, plan);
     if (!config.suit_isomorphism || spot.street() != Street::River)
-        return train(spot, config, root, plan, plo::Deals(spot, config, std::move(ranges)), start,
+        return train(spot, runs, root, plan, plo::Deals(spot, config, std::move(ranges)), start,
                      overhead);
 
     Spot canonical = spot;
@@ -1372,10 +1449,11 @@ Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& 
             batch->solved.try_emplace(std::move(key), batch->results.size());
         if (!inserted) {
             mapping.columns = batch->mappings[entry->second].columns;
-            Result reused = batch->results[entry->second];
+            auto& reused = runs.results.front();
+            reused = batch->results[entry->second];
             reused.stats.reused = true;
             reused.stats.iteration_seconds = 0;
-            return reused;
+            return;
         }
     }
 
@@ -1387,14 +1465,35 @@ Result solve_one(const Spot& spot, const SolveConfig& config, plo::SuitMapping& 
                 mapping.columns[p].push_back(hand.mask());
         }
     }
-    return train(canonical, config, root, plan, deals, start, overhead);
+    return train(canonical, runs, root, plan, deals, start, overhead);
 }
 
 }  // namespace
 
+std::vector<Result> solve_gpu_sweep(const Spot& spot, std::span<const SolveConfig> configs) {
+    if (configs.empty()) return {};
+    const auto& first = configs.front();
+    for (const auto& run : configs) {
+        if (!run.gpu_traversal || run.estimate_only || run.threads != first.threads ||
+            run.omaha_memory_mib != first.omaha_memory_mib ||
+            run.suit_isomorphism != first.suit_isomorphism ||
+            run.collect_strategies != first.collect_strategies)
+            throw std::invalid_argument(
+                "A GPU sweep requires full traversal and a fixed game layout");
+    }
+
+    plo::SuitMapping mapping;
+    std::vector<Result> results(configs.size());
+    solve_runs(spot, {configs, results}, mapping);
+    for (auto& result : results)
+        if (!result.stats.canonical_board.empty()) mapping.restore(result);
+    return results;
+}
+
 Result solve(const Spot& spot, const SolveConfig& config) {
     plo::SuitMapping mapping;
-    auto result = solve_one(spot, config, mapping, nullptr);
+    Result result{};
+    solve_runs(spot, {{&config, 1}, {&result, 1}}, mapping);
     if (!result.stats.canonical_board.empty()) mapping.restore(result);
     return result;
 }
@@ -1404,8 +1503,11 @@ std::vector<Result> solve_batch(std::span<const Spot> spots, const SolveConfig& 
     batch.results.reserve(spots.size());
     batch.mappings.resize(spots.size());
 
-    for (size_t i = 0; i < spots.size(); i++)
-        batch.results.push_back(solve_one(spots[i], config, batch.mappings[i], &batch));
+    for (size_t i = 0; i < spots.size(); i++) {
+        Result result{};
+        solve_runs(spots[i], {{&config, 1}, {&result, 1}}, batch.mappings[i], &batch);
+        batch.results.push_back(std::move(result));
+    }
 
     // Keep shared results in canonical suits until the last possible reuse.
     for (size_t i = 0; i < spots.size(); i++) {

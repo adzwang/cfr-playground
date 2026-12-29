@@ -6,31 +6,48 @@ __device__ float input_reach(ReachRow row, int hand, const float* reach, const u
     return reach[row.first + hand];
 }
 
-__device__ float positive_total(const Decision& node, const float* regrets, int hand) {
+__device__ float positive_total(const Decision& node, const float* weights, int hand) {
     const int width = node.hands[node.actor];
     float total = 0;
     for (int a = 0; a < node.actions; a++)
-        total += fmaxf(0.f, regrets[node.policy + a * width + hand]);
+        total += fmaxf(0.f, weights[node.policy + a * width + hand]);
     return total;
 }
 
-__device__ float action_probability(float regret, float total, int actions) {
-    return total > 0 ? fmaxf(0.f, regret) / total : 1.f / actions;
+__device__ float action_probability(float weight, float total, int actions) {
+    return total > 0 ? fmaxf(0.f, weight) / total : 1.f / actions;
 }
 
-extern "C" __global__ void descend(const Decision* decisions, const float* regrets,
+// Normalize positive regrets for training or cumulative strategy weights for screening.
+extern "C" __global__ void descend(const Decision* decisions, const float* weights,
                                     float* reach, const unsigned* parents) {
     const Decision& node = decisions[blockIdx.y];
     const int width = node.hands[node.actor];
     for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < width; h += blockDim.x * gridDim.x) {
         const float input = input_reach(node.reach, h, reach, parents);
-        const float total = positive_total(node, regrets, h);
+        const float total = positive_total(node, weights, h);
 
         for (int a = 0; a < node.actions; a++) {
             const int i = a * width + h;
-            const float prob = action_probability(regrets[node.policy + i], total, node.actions);
+            const float prob = action_probability(weights[node.policy + i], total, node.actions);
             reach[node.next_reach + i] = input * prob;
         }
+    }
+}
+
+// Hero chooses the best action for each hand. Opponent frequencies are
+// already included in the reach at each leaf, so those children simply add.
+extern "C" __global__ void respond(const Decision* decisions, int hero, float* values) {
+    const Decision& node = decisions[blockIdx.y];
+    const int width = node.hands[hero];
+    for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < width; h += blockDim.x * gridDim.x) {
+        const float* children = values + node.children[hero] + h;
+        float value = children[0];
+        for (int a = 1; a < node.actions; a++) {
+            const float child = children[a * width];
+            value = node.actor == hero ? fmaxf(value, child) : value + child;
+        }
+        values[node.values[hero] + h] = value;
     }
 }
 

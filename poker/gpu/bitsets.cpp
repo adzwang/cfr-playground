@@ -99,6 +99,31 @@ void BitsetPlan::append(const Deals& board, int hero, int reach, int values, boo
     pass.jobs.push_back(job);
 }
 
+bool BitsetPlan::prefer_rank_groups() const {
+    // Every betting history on the same board shares the same rank bounds.
+    // Count each seat and board once, excluding turn folds without ranks.
+    std::vector<bool> seen(hands.size());
+    size_t boards_seen = 0, hero_hands = 0, words = 0, tied = 0;
+    for (const auto& pass : passes) {
+        for (const auto& job : pass.jobs) {
+            if (job.showdown_values < 0 || seen[job.first_hand]) continue;
+            seen[job.first_hand] = true;
+            boards_seen++;
+            hero_hands += job.hands;
+            words += size_t(job.hands) * job.words;
+            for (int i = 0; i < job.hands; i++) {
+                const auto& hand = hands[job.first_hand + i];
+                // Only complete 32-hand groups inside [lo, hi) are all ties.
+                const int first = (hand.weaker + 31) / 32;
+                tied += std::max(0, hand.weaker_or_tied / 32 - first);
+            }
+        }
+    }
+
+    // Empirical cutoffs for the PLO6 turn fixtures on an RTX 3060.
+    return boards_seen && hero_hands >= 1024 * boards_seen && tied * 5 >= words * 3;
+}
+
 BitsetTerminals::Pass::Pass(const BitsetPlan::Pass& plan)
     : jobs(plan.jobs),
       width(plan.width),
@@ -107,7 +132,8 @@ BitsetTerminals::Pass::Pass(const BitsetPlan::Pass& plan)
       pairs(plan.pairs) {}
 
 BitsetTerminals::BitsetTerminals(const SolverKernels& kernels, const BitsetPlan& plan)
-    : evaluate(kernels.kernel("evaluate_bitsets")),
+    : grouped_ranks(plan.prefer_rank_groups()),
+      evaluate(kernels.kernel(grouped_ranks ? "evaluate_rank_words" : "evaluate_bitsets")),
       masks(plan.masks),
       hands(plan.hands),
       passes{Pass(plan.passes[0]), Pass(plan.passes[1])} {}
@@ -136,6 +162,7 @@ void BitsetTerminals::run(int hero, CUdeviceptr reach, CUdeviceptr values,
     }
 
     stats.gpu_bitsets += count;
+    stats.gpu_rank_groups = grouped_ranks;
     stats.gpu_folds += pass.folds;
     stats.gpu_showdowns += pass.showdowns;
     stats.gpu_pairs += pass.pairs;

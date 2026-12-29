@@ -11,20 +11,39 @@ bazel build --config=cuda //poker:river
 python3 -B poker/benchmark/gpu/profile_traversal.py --output /tmp/poker-profile
 ```
 
+See [current turn benchmark menus](../README.md) before comparing with older
+measurements. Earlier tables used the menus stated in each section.
+
 To repeat a single case, append `--cases plo6 --iterations 100 --repeat 3`.
 Choose a new output directory to keep earlier measurements. The profiler
 overwrites files of the same name. Use `--binary PATH` to select a CUDA
 binary built from the same source. Kernel resource checks compile the
 current checkout independently with the same PTX target as the Bazel build.
 
+For a time-to-target comparison, vary the averaging exponent while keeping
+the evaluation interval fixed. Add `--no-gpu-screening` to check every
+checkpoint on the CPU. Repeat across boards and targets before choosing
+an exponent. Earlier quadratic experiments used `--gamma=2`.
+
+```sh
+for gamma in 2 4 6 8; do
+    python3 -B poker/benchmark/gpu/profile_traversal.py \
+        --output "/tmp/poker-gamma-$gamma" --gamma "$gamma" \
+        --iterations 500 --target 0.001 --interval 10 \
+        --cases turn4-deep turn5-deep turn6-deep turn6-monotone-deep
+done
+```
+
 ## Reading the trace
 
 The runner launches the normal solver twice for each trial, alternating order.
 One run uses [CUPTI activity tracing](activity.cpp) and one runs uninstrumented.
-Both use exact chance, FP32 DCFR, a fixed iteration count and one final
-double-precision CPU evaluation. The script checks the full-precision CLI
+Both use exact chance and FP32 DCFR. By default they run a fixed number
+of iterations with one final double-precision CPU evaluation. With
+`--target` they can stop early. The script checks the full-precision CLI
 results match. It also checks every traced launch against its GPU kernel
-record, the terminal batch counts and the size of the final download.
+record, the terminal batch counts, two root downloads per GPU estimate
+and one full strategy download per CPU check.
 
 * `timings.csv` lists calls, total milliseconds and mean microseconds per
   operation. The named kernels run on the GPU. The launch row measures
@@ -608,3 +627,138 @@ python3 -B poker/benchmark/gpu/compare_traversal.py /tmp/river-before \
     --cases turn4-deep turn5-deep turn6-deep turn6-weighted-deep turn6-monotone-deep \
     > /tmp/gpu-turn.csv
 ```
+
+## How the turn solver has changed since f3ca9b8
+
+The first CPU solver and today's solver played the same heads-up games.
+We used the [turn4-deep, turn5-deep and turn6-deep ranges](../omaha_cases.py)
+on Ac Kd 8c 7h, 100 in the pot, 800 behind, half-pot and pot turn bets,
+and pot river bets. We restricted raises to `max` on both builds because
+the first version offered fewer raise choices. Each solve enumerated all
+48 rivers, requested 12 threads and skipped strategy printing.
+
+### Time to 0.1% of the pot
+
+Median milliseconds across three separate processes per mode on the same
+machine. The first solver used CPU FP64 DCFR with quadratic averaging and
+checks every 50 iterations. Current CPU runs used FP64 with sixth-power
+averaging and checks every 100. Current GPU runs used an RTX 3060, FP32
+training, sixth-power averaging and screening every 10. Every stop was
+verified on the CPU. Process time includes setup and CUDA startup.
+
+| Game | Hands | Original CPU ms | Current CPU ms | Current GPU ms | GPU speedup over original | Loop only, original → GPU ms |
+|---|---|---:|---:|---:|---:|---:|
+| PLO4 | 624 × 736 | 2,616 | 1,403 | 564 | 4.64× | 2,497 → 175 |
+| PLO5 | 810 × 900 | 3,706 | 1,771 | 773 | 4.80× | 3,582 → 337 |
+| PLO6 | 612 × 678 | 3,218 | 1,617 | 524 | 6.14× | 3,112 → 142 |
+
+The old solver stopped at 100 iterations in each case. The GPU stopped
+at 70, 80 and 60 respectively. Smaller games can favour the CPU. On the
+original `turn4` example with 21 × 36 hands, the old CPU took 74 ms,
+the current CPU took 69 ms and the GPU took 343 ms including startup.
+
+### Holding iteration count and weights fixed
+
+Two runs per build, 100 iterations, quadratic averaging and a single
+final check. Full-precision CPU EVs and gaps matched the original on all
+three spots. The GPU used FP32 and gave slightly different EVs and gaps.
+All nine configurations finished below 0.1 chips of exploitability.
+
+| Game | Original CPU loop ms | Current CPU loop ms | Current GPU loop ms | GPU loop speedup | GPU process speedup |
+|---|---:|---:|---:|---:|---:|
+| PLO4 | 2,528 | 1,277 | 211 | 11.96× | 4.28× |
+| PLO5 | 3,345 | 1,710 | 341 | 9.80× | 4.69× |
+| PLO6 | 2,909 | 1,403 | 189 | 15.43× | 5.40× |
+
+To repeat the first comparison, build the original sources from
+`f3ca9b8` with GCC 14, C++23 and `-O3`. For example, set `old` to
+the path to that executable and run the following commands in Bash.
+
+```bash
+args=(--game=plo4 AcKd8c7h 'AKQJ,AKQT,AKJT,AQJT' 'QJT9,JT98,T987,9876'
+      100 800 50,100 500 max --algorithm=dcfr --summary --threads=12
+      --target=0.001 --stats --full-precision)
+time "$old" "${args[@]}" --interval=50
+time bazel-bin/poker/river "${args[@]}"
+time bazel-bin/poker/river "${args[@]}" --gpu-traversal
+```
+
+For fixed work, remove the target, change 500 to 100 and add `--gamma=2`
+to the two current commands.
+
+## GPU screening and sixth-power averaging
+
+The following measurements restore the usual `3x,max` raises. They compare
+the previous GPU defaults at `c1abc4f` against the new defaults at a
+0.1% target. Medians of two pairs with reversed order, in loop milliseconds.
+
+| Turn | Iterations before → after | Loop ms before → after | Saved ms (%) | GPU checks | CPU checks | Final gap in chips |
+|---|---:|---:|---:|---:|---:|---:|
+| PLO4 | 100 → 80 | 413 → 376 | 37 (9.0%) | 8 | 1 | 0.08351 |
+| PLO5 | 100 → 70 | 694 → 543 | 151 (21.8%) | 7 | 1 | 0.08848 |
+| PLO6 | 100 → 50 | 347 → 229 | 118 (34.0%) | 5 | 1 | 0.09034 |
+| PLO6 monotone | 300 → 250 | 1,099 → 960 | 139 (12.6%) | 25 | 1 | 0.09746 |
+
+With `--no-gpu-screening --interval=10` each result matched the screened
+run exactly, including the stopping iteration, EV and exploitability.
+With `--gamma=2 --no-gpu-screening --interval=100` the full-precision
+summaries matched the earlier build.
+
+Two CUPTI traces per deep case showed prefix scans and their queries
+taking 62.8% of kernel time on PLO4 and 73.1% on PLO5. The PLO6 bitset
+kernel took 60.5%. The best-response decision kernel alone took 0.5–0.8%.
+Each screen also runs a reach pass, terminal kernels and chance averaging.
+
+## Turn results with click, 3x and maximum raises
+
+Both builds used the same menu. The main deep cases open half pot or pot on
+the turn and pot on the river, with 100 in the pot and 800 behind. Adding
+3x to the click and maximum menu grew FP32 training tables by about 62%.
+PLO4 went from 150 to 242 MiB, PLO5 from 184 to 298 MiB and PLO6 from
+136 to 219 MiB. These are table sizes from `--estimate`, excluding other
+device buffers. The last two cases below use 400 behind and only click and
+maximum raises to isolate wider ranges.
+
+The baseline already used gamma 6 and GPU screening. The new build overlaps
+two 32-entry prefix scans, packs medium-sized blocker tables, skips empty
+opponent rows and groups PLO6 rank comparisons on tie-heavy boards.
+These single runs each build a fresh game. Each row reports medians of
+four before/after pairs in alternating order on an RTX 3060. Loop time
+includes checkpoints. Process time also includes setup, final EV and exit.
+
+| Case | Iterations | Gap in chips | Loop ms before → after | Loop ms saved (%) | Process ms before → after |
+|---|---:|---:|---:|---:|---:|
+| turn4-deep | 70 | 0.09616 | 1,676 → 1,277 | 399 (23.8%) | 2,585 → 2,223 |
+| turn5-deep | 80 | 0.08284 | 3,218 → 2,275 | 943 (29.3%) | 4,171 → 3,235 |
+| turn6-deep | 60 | 0.06823 | 1,290 → 1,280 | 10 (0.8%) | 2,063 → 2,029 |
+| turn5-packed | 50 | 0.09296 | 2,288 → 1,495 | 793 (34.7%) | 3,126 → 2,267 |
+| turn6-ties | 50 | 0.07854 | 1,108 → 984 | 125 (11.2%) | 1,739 → 1,624 |
+
+All full-precision summaries matched, including EV, stopping iteration and
+CPU-verified exploitability. Ordinary deep PLO6 stayed on the original
+bitset kernel. Its timing difference was within run-to-run variation.
+The 1,590-hand tie case activated the rank shortcut. The 1,728-hand PLO5
+case saved 27.75 MiB of device buffers. The two smaller prefix cases
+already fit 16-bit indices and used about 0.46 MiB more for row metadata.
+
+To reproduce with a saved CUDA binary from before these changes, run
+
+```sh
+bazel build --config=cuda //poker:river
+python3 -B poker/benchmark/gpu/compare_traversal.py /tmp/river-before \
+    --cases turn4-deep turn5-deep turn6-deep turn5-packed turn6-ties \
+    --iterations 500 --target 0.001 --interval 10 --repeat 4 > /tmp/turn-comparison.csv
+```
+
+### Reusing a game for independent solves
+
+For `turn4-deep`, three five-iteration solves with gamma 2, 4 and 6 took
+2,073 ms in separate calls to `solve` and 1,291 ms in `solve_gpu_sweep`.
+Sharing setup saved 783 ms (37.7%) across three runs. These are medians
+of four alternating pairs in one process after a warmup. Both timers
+include the first game build, CPU evaluation and final cleanup. The short
+runs isolate setup costs and do not establish time to convergence.
+
+The [CLI sweep example](../../README.md#repeating-the-same-spot-with-different-settings)
+uses a 0.1% pot target instead. It reached that target in 110, 80 and 70
+iterations respectively. Each run began with empty training tables.

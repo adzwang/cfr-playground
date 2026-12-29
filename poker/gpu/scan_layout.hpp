@@ -6,11 +6,20 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <limits>
 #include <span>
 #include <vector>
 
 namespace river::plo {
+
+// The total is the final one-based slot of a nonempty list. It carries
+// the sign even when one or both rank boundaries are zero.
+inline PackedQuery pack_query(Query query) {
+    using Word = unsigned long long;
+    return {(Word(query.total < 0) << 63) | (Word(std::abs(query.weaker)) << 42) |
+            (Word(std::abs(query.weaker_or_tied)) << 21) | Word(std::abs(query.total))};
+}
 
 // One entry per subset, including subsets with no surviving opponent hands.
 struct BlockerList {
@@ -32,9 +41,12 @@ struct ScanLayout {
 
     // Prefix indices are signed and one-based. Reach columns are unsigned
     // and zero-based. Both bounds apply to one board and one opponent.
-    bool fits_compact_indices(size_t reach_columns) const {
-        return entries <= std::numeric_limits<short>::max() &&
-               reach_columns <= size_t(std::numeric_limits<unsigned short>::max()) + 1;
+    QueryFormat query_format(size_t reach_columns) const {
+        if (reach_columns > size_t(std::numeric_limits<unsigned short>::max()) + 1)
+            return QueryFormat::Wide;
+        if (entries <= std::numeric_limits<short>::max()) return QueryFormat::Compact;
+        if (entries <= PackedQuery::limit) return QueryFormat::Packed;
+        return QueryFormat::Wide;
     }
 
     // Each short list gets one thread. Group by length so neighbouring

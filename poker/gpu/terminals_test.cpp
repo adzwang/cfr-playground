@@ -66,7 +66,7 @@ TEST(Gpu, BlockerQueriesMatchDoubleSweeps) {
           Spot{"AcKc8c7c2c", {"AKQJ9&ds", "QJT98&ds"}, 100, 400, {100}, {}, Game::PLO5},
           Spot{"AcKc8c7c2c", {"AKQJ95&ts", "QJT986&ts"}, 100, 400, {100}, {}, Game::PLO6},
           // Both players need more than 32,767 prefix slots here. Exercise
-          // the wide path between compact jobs within the same CUDA launch.
+          // the packed path between compact jobs within the same CUDA launch.
           Spot{"AcKd8c7h2c", {"rundown&ss", "rundown&ts"}, 100, 400, {100}, {}, Game::PLO6},
           Spot{"AcKd8c7h2c", {"QsJhTh9h", "QdJsTs9s"}, 100, 400, {100}, {}, Game::PLO4}}) {
         boards.emplace_back(spot, SolveConfig{.suit_isomorphism = true});
@@ -172,6 +172,34 @@ TEST(Gpu, SharedReachPreservesEveryPayoffAndOutputOrder) {
     EXPECT_EQ(stats.gpu_showdowns, 3u);
 }
 
+TEST(Gpu, EmptyReachClearsBothOutputsAndTinyReachReactivatesTheRow) {
+    plo::SolverKernels kernels;
+    plo::Job job{};
+    job.opponents = 33;
+    job.hands = 3;
+    job.live = 1;
+    job.payoff = 100;
+    job.fold_values = 3;
+    job.fold_payoff = -50;
+    gpu::Buffer jobs(std::vector{job});
+    gpu::Buffer reach(std::vector<float>(33, 0));
+    gpu::Buffer values(std::vector<float>(6, 42));
+    auto mark = [&] {
+        gpu::launch(kernels.kernel("mark_live_rows"), 32, jobs.address, 1, reach.address);
+        return jobs.download().front().live;
+    };
+    ASSERT_EQ(mark(), 0);
+    // Empty rows must not dereference any scan or query buffers.
+    gpu::launch(kernels.kernel("evaluate"), 3, jobs.address, CUdeviceptr{}, values.address);
+    EXPECT_EQ(values.download(), std::vector<float>(6, 0));
+
+    const float tiny = 0x1p-80f;
+    gpu::check(cuMemcpyHtoD(reach.address + 32 * sizeof(float), &tiny, sizeof(tiny)));
+    EXPECT_EQ(mark(), 1);
+    reach.clear();
+    EXPECT_EQ(mark(), 0);
+}
+
 TEST(Gpu, TraversalSharesOnlyTheRespondersFoldAndCallScan) {
     // Check/check and two possible bets with fold/call replies give five
     // leaves per pass. Only one bet has hero as the responding player.
@@ -185,12 +213,7 @@ TEST(Gpu, TraversalSharesOnlyTheRespondersFoldAndCallScan) {
     EXPECT_EQ(result.stats.gpu_batches, 6u);
 }
 
-TEST(Gpu, BitsetsMatchPhysicalDealsAcrossTilesAndPartialWords) {
-    // The same classes on both sides produce both blocked combos and
-    // legal ties. One extra hand makes the final group of four partial.
-    const std::string range = "AKQJ95&ts,AKQT95&ts,AKJT95&ts";
-    const Spot spot{"AcKd8c7h2c", {range, range + ",AsKcQsJhTs4h"}, 100, 400, {100}, {},
-                    Game::PLO6};
+void check_bitset_deals(const Spot& spot, bool grouped) {
     const plo::Deals board(spot);
     ASSERT_GT(board.hands[0].size(), 512u);
     ASSERT_NE(board.hands[1].size() % 4, 0u);
@@ -204,6 +227,7 @@ TEST(Gpu, BitsetsMatchPhysicalDealsAcrossTilesAndPartialWords) {
         plan.append(board, hero, 0, 2 * n, false, 50);
         plan.append(board, hero, 1, 3 * n, true, 100);
     }
+    ASSERT_EQ(plan.prefer_rank_groups(), grouped);
 
     plo::SolverKernels kernels;
     plo::BitsetTerminals terminals(kernels, plan);
@@ -262,6 +286,27 @@ TEST(Gpu, BitsetsMatchPhysicalDealsAcrossTilesAndPartialWords) {
         std::fill(weights.begin() + 512, weights.end(), 0.f);
         check(weights);
     }
+}
+
+TEST(Gpu, BitsetsMatchPhysicalDealsAcrossTilesAndPartialWords) {
+    // One extra hand makes the final group of four partial.
+    const std::string range = "AKQJ95&ts,AKQT95&ts,AKJT95&ts";
+    check_bitset_deals(
+        {"AcKd8c7h2c", {range, range + ",AsKcQsJhTs4h"}, 100, 400, {100}, {}, Game::PLO6}, false);
+}
+
+TEST(Gpu, GroupedRanksMatchPhysicalDealsAcrossTilesAndPartialWords) {
+    // Top two pair ties most of the time. A set and a missed draw
+    // test mixed groups at both ends of the sorted opponent range.
+    const std::string range = "AKQJ95&ds";
+    check_bitset_deals({"AcKd8c7h2s",
+                        {range + ",KsKhQsJhTs4h,3c4s5h6dTdJc", range + ",KcKhQdJhTs4h"},
+                        100,
+                        400,
+                        {100},
+                        {},
+                        Game::PLO6},
+                       true);
 }
 
 TEST(Gpu, SelectsPlo6BitsetsByOverlapForEachTurnSolve) {
@@ -436,6 +481,150 @@ TEST(Gpu, TraversalMatchesExportedPoliciesAndCheckpoints) {
             ASSERT_EQ(device.strategies[i].probabilities, policy.probabilities) << policy.history;
         }
     }
+}
+
+TEST(Gpu, ScreeningOnlySkipsChecksAboveTheTargetMargin) {
+    const std::array cases = {
+        Spot{"AcKc8c", {"AKQJ&ds", "QJT9&ds"}, 100, 100, {100}, {}, Game::PLO4},
+        Spot{"AcKc8c7c", {"AKQJ9&ds", "QJT98&ds"}, 100, 250, {50, 100}, {2}, Game::PLO5},
+        Spot{"AcKd8c7h", {"AKQJ95&ts:0.7", "QJT986&ts"}, 100, 400, {100}, {}, Game::PLO6},
+    };
+
+    for (const auto& spot : cases) {
+        SCOPED_TRACE(spot.board);
+        SolveConfig config{.max_iterations = 3,
+                           .evaluation_interval = 3,
+                           .averaging_delay = 1,
+                           .collect_strategies = false,
+                           .suit_isomorphism = true,
+                           .fp32 = true,
+                           .gpu_traversal = true};
+        const auto reference = solve(spot, config);
+        ASSERT_GT(reference.exploitability, 0.002);
+        EXPECT_EQ(reference.stats.gpu_checks, 0u);
+        EXPECT_EQ(reference.stats.cpu_checks, 1u);
+        if (spot.game == Game::PLO6) {
+            EXPECT_GT(reference.stats.gpu_bitsets, 0u);
+        }
+
+        // The CPU accepts equality. A near miss inside the 0.001-chip
+        // cushion must also be verified, then training must continue.
+        config.max_iterations = 4;
+        config.target_exploitability = reference.exploitability / spot.pot + 1e-12;
+        const auto hit = solve(spot, config);
+        EXPECT_TRUE(hit.target_reached);
+        EXPECT_EQ(hit.iterations, 3);
+        EXPECT_EQ(hit.stats.gpu_checks, 1u);
+        EXPECT_EQ(hit.stats.cpu_checks, 1u);
+        EXPECT_EQ(hit.exploitability, reference.exploitability);
+        EXPECT_EQ(hit.oop_ev, reference.oop_ev);
+
+        config.target_exploitability = (reference.exploitability - 0.0005) / spot.pot;
+        const auto near = solve(spot, config);
+        EXPECT_EQ(near.iterations, 4);
+        EXPECT_EQ(near.stats.cpu_checks, 2u);
+
+        config.target_exploitability = (reference.exploitability - 0.002) / spot.pot;
+        const auto skipped = solve(spot, config);
+        EXPECT_EQ(skipped.stats.gpu_checks, 1u);
+        EXPECT_EQ(skipped.stats.cpu_checks, 1u);
+        EXPECT_EQ(skipped.iterations, 4);
+        EXPECT_EQ(skipped.exploitability, near.exploitability);
+        EXPECT_EQ(skipped.oop_ev, near.oop_ev);
+    }
+}
+
+TEST(Gpu, ScreeningRespectsCallbacksAndExplicitIntervals) {
+    const Spot spot{"AcKd8c7h2c", {"AKQJ&ds", "QJT9&ds"}, 100, 100, {100}, {}, Game::PLO4};
+    SolveConfig config{
+        .max_iterations = 21, .target_exploitability = 0., .fp32 = true, .gpu_traversal = true};
+    const auto screened = solve(spot, config);
+    EXPECT_EQ(screened.stats.gpu_checks, 2u);
+    EXPECT_EQ(screened.stats.cpu_checks, 1u);
+
+    config.evaluation_interval = 7;
+    config.gpu_screening = false;
+    const auto exact = solve(spot, config);
+    EXPECT_EQ(exact.stats.cpu_checks, 3u);
+    EXPECT_EQ(exact.stats.gpu_checks, 0u);
+    EXPECT_EQ(exact.exploitability, screened.exploitability);
+    ASSERT_EQ(exact.strategies.size(), screened.strategies.size());
+    for (size_t i = 0; i < exact.strategies.size(); i++)
+        EXPECT_EQ(exact.strategies[i].probabilities, screened.strategies[i].probabilities);
+
+    config.gpu_screening = true;
+    std::vector<int> checkpoints;
+    config.on_progress = [&](const Progress& p) { checkpoints.push_back(p.iterations); };
+    const auto progress = solve(spot, config);
+    EXPECT_EQ(progress.stats.gpu_checks, 0u);
+    EXPECT_EQ(checkpoints, (std::vector<int>{7, 14, 21}));
+}
+
+TEST(Gpu, SweepResetsTrainingAndRestoresEachOriginalSuitMapping) {
+    SolveConfig first{.max_iterations = 8,
+                      .target_exploitability = 0.0001,
+                      .evaluation_interval = 2,
+                      .averaging_exponent = 2,
+                      .threads = 2,
+                      .suit_isomorphism = true,
+                      .fp32 = true,
+                      .gpu_traversal = true};
+    std::array runs{first, first, first, first};
+    runs[1].algorithm = Algorithm::CFRPlus;
+    runs[1].max_iterations = 3;
+    runs[1].averaging_delay = 1;
+    runs[2].averaging_exponent = 6;
+    runs[2].on_progress = [](const Progress&) {};
+
+    for (const auto& spot :
+         {Spot{"AsKs8s7s2s", {"AKQJ&ds", "QJT9&ds"}, 100, 300, {100}, {2}, Game::PLO4},
+          Spot{"AcKd8c7h", {"AKQJ&ds", "QJT9&ds"}, 100, 300, {100}, {2}, Game::PLO4}}) {
+        const auto results = solve_gpu_sweep(spot, runs);
+        ASSERT_EQ(results.size(), runs.size());
+        for (size_t i = 0; i < runs.size(); i++) {
+            SCOPED_TRACE(i);
+            const auto fresh = solve(spot, runs[i]);
+            const auto& result = results[i];
+            EXPECT_EQ(result.stats.gpu_plan_reused, i != 0);
+            EXPECT_FALSE(result.stats.reused);
+            EXPECT_EQ(result.stats.gpu_checks, fresh.stats.gpu_checks);
+            EXPECT_EQ(result.stats.cpu_checks, fresh.stats.cpu_checks);
+            EXPECT_EQ(result.stats.gpu_scans, fresh.stats.gpu_scans);
+            EXPECT_EQ(result.iterations, fresh.iterations);
+            EXPECT_EQ(result.target_reached, fresh.target_reached);
+            EXPECT_EQ(result.oop_ev, fresh.oop_ev);
+            EXPECT_EQ(result.exploitability, fresh.exploitability);
+            ASSERT_EQ(result.strategies.size(), fresh.strategies.size());
+            for (size_t j = 0; j < result.strategies.size(); j++) {
+                EXPECT_EQ(result.strategies[j].hands, fresh.strategies[j].hands);
+                EXPECT_EQ(result.strategies[j].probabilities, fresh.strategies[j].probabilities);
+            }
+        }
+    }
+}
+
+TEST(Gpu, SweepResetsBitsetTrainingAndRejectsLayoutChangesBeforeTraining) {
+    const Spot spot{"AcKd8c7h", {"AKQJ95&ds", "AKQJ95&ds"}, 100, 100, {100}, {}, Game::PLO6};
+    SolveConfig config{
+        .max_iterations = 2, .collect_strategies = false, .fp32 = true, .gpu_traversal = true};
+    std::array runs{config, config};
+    const auto results = solve_gpu_sweep(spot, runs);
+    ASSERT_EQ(results.size(), 2u);
+    EXPECT_TRUE(results[1].stats.gpu_rank_groups);
+    EXPECT_EQ(results[0].stats.gpu_bitsets, results[1].stats.gpu_bitsets);
+    EXPECT_EQ(results[0].oop_ev, results[1].oop_ev);
+    EXPECT_EQ(results[0].exploitability, results[1].exploitability);
+    EXPECT_TRUE(solve_gpu_sweep(spot, {}).empty());
+
+    runs[0].on_progress = [](const Progress&) { ADD_FAILURE() << "Started an invalid sweep"; };
+    runs[1].threads++;
+    EXPECT_THROW(solve_gpu_sweep(spot, runs), std::invalid_argument);
+    runs[1] = config;
+    runs[1].gpu_traversal = false;
+    EXPECT_THROW(solve_gpu_sweep(spot, runs), std::invalid_argument);
+    runs[1] = config;
+    runs[1].averaging_exponent = -1;
+    EXPECT_THROW(solve_gpu_sweep(spot, runs), std::invalid_argument);
 }
 
 TEST(Gpu, TraversalRejectsIncompatibleSettings) {

@@ -106,6 +106,81 @@ std::vector<double> raise_sizes(std::string_view list) {
     return multiples;
 }
 
+void print_result(const river::Spot& spot, const river::SolveConfig& config,
+                  const river::Result& result, bool stats, bool full_precision) {
+    if (stats) {
+        const auto& info = result.stats;
+        std::cerr << "execution_bytes=" << info.execution_bytes
+                  << " estimated_bytes=" << info.estimated_bytes << " ";
+        std::cerr << "threads=" << info.threads << " hands=" << info.hands[0] << ","
+                  << info.hands[1] << " representatives=" << info.policy_rows[0] << ","
+                  << info.policy_rows[1] << " slots=" << info.blocker_slots
+                  << " iteration_seconds=" << info.iteration_seconds;
+        if (config.algorithm == river::Algorithm::DCFR)
+            std::cerr << " gamma=" << config.averaging_exponent;
+        std::cerr << " cpu_checks=" << info.cpu_checks;
+        if (config.gpu_traversal)
+            std::cerr << " gpu_bytes=" << info.gpu_bytes << " gpu_checks=" << info.gpu_checks
+                      << " gpu_plan_reused=" << info.gpu_plan_reused
+                      << " gpu_rank_groups=" << info.gpu_rank_groups;
+        if (config.gpu_terminals || config.gpu_traversal) {
+            std::cerr << " gpu_batches=" << info.gpu_batches << " gpu_folds=" << info.gpu_folds
+                      << " gpu_showdowns=" << info.gpu_showdowns << " gpu_scans=" << info.gpu_scans
+                      << " gpu_pairs=" << info.gpu_pairs << " gpu_bitsets=" << info.gpu_bitsets;
+        }
+        if (config.fp32) std::cerr << " training=fp32";
+        std::cerr << " training_bytes=" << info.training_bytes;
+        if (info.legal_turns) {
+            std::cerr << " turns=" << info.legal_turns
+                      << " turn_representatives=" << info.turn_representatives;
+        }
+        if (info.legal_rivers) {
+            std::cerr << " rivers=" << info.legal_rivers
+                      << " river_representatives=" << info.river_representatives
+                      << " chance=" << (config.sample_rivers ? "sampled" : "exact");
+        }
+        if (!info.canonical_board.empty()) std::cerr << " canonical_board=" << info.canonical_board;
+        std::cerr << '\n';
+    }
+
+    if (spot.game == Game::PLO4) std::cout << "PLO4 | ";
+    if (spot.game == Game::PLO5) std::cout << "PLO5 | ";
+    if (spot.game == Game::PLO6) std::cout << "PLO6 | ";
+
+    if (full_precision) {
+        std::cout << std::setprecision(17);
+    } else {
+        std::cout << std::fixed << std::setprecision(6);
+    }
+
+    std::cout << "Board " << spot.board << " | pot " << spot.pot << " | stack " << spot.stack
+              << " | iterations " << result.iterations << "\nOOP EV " << result.oop_ev
+              << " | IP EV " << spot.pot - result.oop_ev << " | exploitability "
+              << result.exploitability << " chips\n";
+
+    if (config.target_exploitability) {
+        std::cout << (result.target_reached ? "Target reached" : "Iteration limit reached") << " | "
+                  << 100 * result.exploitability / spot.pot << "% pot\n";
+    }
+
+    for (auto& strategy : result.strategies) {
+        std::cout << '\n'
+                  << strategy.history << (strategy.player == river::Player::OOP ? " OOP" : " IP")
+                  << '\n';
+
+        for (size_t hand = 0; hand < strategy.hands.size(); hand++) {
+            std::cout << strategy.hands[hand];
+
+            for (size_t action = 0; action < strategy.actions.size(); action++) {
+                std::cout << "  " << strategy.actions[action] << ' '
+                          << strategy.probabilities[action][hand];
+            }
+
+            std::cout << '\n';
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -120,6 +195,7 @@ int main(int argc, char** argv) try {
     std::string_view bet_sizes = "standard";
     river::SolveConfig config;
     std::optional<river::Algorithm> algorithm;
+    std::vector<double> gammas;
     bool progress = false;
     bool count_only = false;
     bool full_precision = false;
@@ -143,10 +219,14 @@ int main(int argc, char** argv) try {
                    "Both seats at every flop or turn raise, IP facing a lead on the river.\n"
                    "click or 2x repeats the last increment. Larger sizes multiply the total.\n"
                    "--threads=1 --stats --full-precision  Omaha: --isomorphism --sparse --fp32\n"
-                   "--target=0.001 (fraction of pot) --interval=100 --progress --summary\n"
+                   "--target=0.001 (fraction of pot) --progress --summary\n"
+                   "--interval=N (default 10 with GPU screening, 100 otherwise)\n"
                    "--gpu-terminals (CUDA build, Omaha FP32, one CPU worker)\n"
                    "--gpu-traversal (CUDA build, exact Omaha FP32, CPU threads for evaluation)\n"
+                   "--no-gpu-screening (check every checkpoint on CPU, as with --progress)\n"
                    "--algorithm=dcfr|cfr+|cfr (default dcfr) --delay=0\n"
+                   "--gamma=6 (DCFR averaging exponent, use 2 for quadratic weights)\n"
+                   "--gamma=2,4,6 (independent runs on one --gpu-traversal plan)\n"
                    "--linear (CFR or CFR+ only, selects CFR+ if --algorithm is omitted)\n"
                    "Omaha accepts 3 to 5 board cards. --turn-bets and --river-bets take "
                    "pot|standard|25,50,100\n"
@@ -165,6 +245,8 @@ int main(int argc, char** argv) try {
         } else if (arg == "--gpu-traversal") {
             config.gpu_traversal = true;
             config.fp32 = true;
+        } else if (arg == "--no-gpu-screening") {
+            config.gpu_screening = false;
         } else if (arg == "--gpu-terminals") {
             config.gpu_terminals = true;
             config.fp32 = true;
@@ -213,6 +295,10 @@ int main(int argc, char** argv) try {
             config.target_exploitability = number<double>(arg.substr(9));
         } else if (arg.starts_with("--interval=")) {
             config.evaluation_interval = number(arg.substr(11));
+        } else if (arg.starts_with("--gamma=")) {
+            gammas.clear();
+            for (auto value : split_list(arg.substr(8)))
+                gammas.push_back(number<double>(value));
         } else if (arg.starts_with("--delay=")) {
             config.averaging_delay = number(arg.substr(8));
         } else if (arg == "--algorithm=cfr") {
@@ -234,6 +320,14 @@ int main(int argc, char** argv) try {
         config.algorithm = *algorithm;
     else if (config.linear_averaging)
         config.algorithm = river::Algorithm::CFRPlus;
+
+    if (!gammas.empty()) {
+        if (config.algorithm != river::Algorithm::DCFR)
+            throw std::invalid_argument("--gamma requires DCFR");
+        config.averaging_exponent = gammas.front();
+        if (gammas.size() > 1 && (!config.gpu_traversal || config.estimate_only || count_only))
+            throw std::invalid_argument("Multiple gamma values require --gpu-traversal training");
+    }
 
     if (count_only) {
         if (spot.game == Game::NLH || args.size() != 2) {
@@ -295,9 +389,8 @@ int main(int argc, char** argv) try {
         }
     }
 
-    auto result = river::solve(spot, config);
-
     if (config.estimate_only) {
+        const auto result = river::solve(spot, config);
         const auto& info = result.stats;
         constexpr double mib = 1024 * 1024;
         std::cout << "Training tables (MiB)  flop " << info.street_bytes[0] / mib << "  turn "
@@ -309,69 +402,23 @@ int main(int argc, char** argv) try {
         return 0;
     }
 
-    if (stats) {
-        const auto& info = result.stats;
-        std::cerr << "execution_bytes=" << info.execution_bytes
-                  << " estimated_bytes=" << info.estimated_bytes << " ";
-        std::cerr << "threads=" << info.threads << " hands=" << info.hands[0] << ","
-                  << info.hands[1] << " representatives=" << info.policy_rows[0] << ","
-                  << info.policy_rows[1] << " slots=" << info.blocker_slots
-                  << " iteration_seconds=" << info.iteration_seconds;
-        if (config.gpu_traversal) std::cerr << " gpu_bytes=" << info.gpu_bytes;
-        if (config.gpu_terminals || config.gpu_traversal) {
-            std::cerr << " gpu_batches=" << info.gpu_batches << " gpu_folds=" << info.gpu_folds
-                      << " gpu_showdowns=" << info.gpu_showdowns << " gpu_scans=" << info.gpu_scans
-                      << " gpu_pairs=" << info.gpu_pairs << " gpu_bitsets=" << info.gpu_bitsets;
-        }
-        if (config.fp32) std::cerr << " training=fp32";
-        std::cerr << " training_bytes=" << info.training_bytes;
-        if (info.legal_turns) {
-            std::cerr << " turns=" << info.legal_turns
-                      << " turn_representatives=" << info.turn_representatives;
-        }
-        if (info.legal_rivers) {
-            std::cerr << " rivers=" << info.legal_rivers
-                      << " river_representatives=" << info.river_representatives
-                      << " chance=" << (config.sample_rivers ? "sampled" : "exact");
-        }
-        if (!info.canonical_board.empty()) std::cerr << " canonical_board=" << info.canonical_board;
-        std::cerr << '\n';
-    }
-
-    if (spot.game == Game::PLO4) std::cout << "PLO4 | ";
-    if (spot.game == Game::PLO5) std::cout << "PLO5 | ";
-    if (spot.game == Game::PLO6) std::cout << "PLO6 | ";
-
-    if (full_precision) {
-        std::cout << std::setprecision(17);
+    if (gammas.size() <= 1) {
+        print_result(spot, config, river::solve(spot, config), stats, full_precision);
     } else {
-        std::cout << std::fixed << std::setprecision(6);
-    }
-
-    std::cout << "Board " << spot.board << " | pot " << spot.pot << " | stack " << spot.stack
-              << " | iterations " << result.iterations << "\nOOP EV " << result.oop_ev
-              << " | IP EV " << spot.pot - result.oop_ev << " | exploitability "
-              << result.exploitability << " chips\n";
-
-    if (config.target_exploitability) {
-        std::cout << (result.target_reached ? "Target reached" : "Iteration limit reached") << " | "
-                  << 100 * result.exploitability / spot.pot << "% pot\n";
-    }
-
-    for (auto& strategy : result.strategies) {
-        std::cout << '\n'
-                  << strategy.history << (strategy.player == river::Player::OOP ? " OOP" : " IP")
-                  << '\n';
-
-        for (size_t hand = 0; hand < strategy.hands.size(); hand++) {
-            std::cout << strategy.hands[hand];
-
-            for (size_t action = 0; action < strategy.actions.size(); action++) {
-                std::cout << "  " << strategy.actions[action] << ' '
-                          << strategy.probabilities[action][hand];
+        std::vector<river::SolveConfig> runs(gammas.size(), config);
+        for (size_t i = 0; i < runs.size(); i++) {
+            runs[i].averaging_exponent = gammas[i];
+            if (progress) {
+                runs[i].on_progress = [&, i](const river::Progress& sample) {
+                    std::cerr << "Gamma " << gammas[i] << " | ";
+                    config.on_progress(sample);
+                };
             }
-
-            std::cout << '\n';
+        }
+        const auto results = river::solve_gpu_sweep(spot, runs);
+        for (size_t i = 0; i < results.size(); i++) {
+            std::cout << "Gamma " << gammas[i] << '\n';
+            print_result(spot, runs[i], results[i], stats, full_precision);
         }
     }
 

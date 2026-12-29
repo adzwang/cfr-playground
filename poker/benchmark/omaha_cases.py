@@ -15,6 +15,8 @@ CASES = {
     "turn4-full-mixed": ("plo4", "AcKd8c7h", "AKQJ&ds", "QJT9&ds"),
     "turn5": ("plo5", "AcKc8c7c", "AKQJ9&ds", "QJT98&ds"),
     "turn6": ("plo6", "AcKc8c7c", "AKQJ95&ts", "QJT986&ts"),
+    "turn5-packed": ("plo5", "AcKd8c7h", "AKQJ9,AKQT9,AKJT9", "AKQJ9,AKQT9,AKJT9"),
+    "turn6-ties": ("plo6", "AcKd8c7h", "AKQJ95&ds", "AKQJ95&ds"),
     "turn4-deep": ("plo4", "AcKd8c7h", "AKQJ,AKQT,AKJT,AQJT", "QJT9,JT98,T987,9876"),
     "turn5-deep": ("plo5", "AcKd8c7h", "AKQJ9&ds,AKQT9&ds,AKJT9&ds",
                    "QJT98&ds,JT987&ds,T9876&ds"),
@@ -41,15 +43,20 @@ CASES["turn6-monotone-deep"] = (game, "AcKc8c7c", oop, ip)
 
 def arguments(case, iterations):
     game, board, oop, ip = CASES[case]
+    # Standard depth comparisons add a raise to 3x at SPR 8.
+    # The full-menu stress tests keep all the solver's default raises.
     if case.endswith("-deep"):
         return [f"--game={game}", board, oop, ip, "100", "800", "50,100", str(iterations),
-                "3x,max", "--algorithm=dcfr", "--summary"]
+                "click,3x,max", "--algorithm=dcfr", "--summary"]
     if case == "turn4-deep-sizes":
         return [f"--game={game}", board, oop, ip, "100", "800", "standard", str(iterations),
-                "3x,max", "--river-bets=50,100", "--algorithm=dcfr", "--summary"]
+                "click,3x,max", "--river-bets=50,100", "--algorithm=dcfr", "--summary"]
     if case == "turn4-deep-raises":
         return [f"--game={game}", board, oop, ip, "100", "600", "standard", str(iterations),
                 "--algorithm=dcfr", "--summary"]
+    if case in ("turn5-packed", "turn6-ties"):
+        return [f"--game={game}", board, oop, ip, "100", "400", "50,100", str(iterations),
+                "click,max", "--algorithm=dcfr", "--summary"]
     if case.startswith("flop"):
         sizes = "standard" if case == "flop4-standard" else "pot"
         opening = "standard" if sizes == "standard" else "100"
@@ -57,6 +64,9 @@ def arguments(case, iterations):
                 f"--turn-bets={sizes}", f"--river-bets={sizes}", "--algorithm=dcfr", "--summary"]
     if case in ("turn4", "turn5", "turn6"):
         return [f"--game={game}", board, oop, ip, "100", "400", "100", str(iterations),
-                "max", "--algorithm=dcfr", "--summary"]
+                "click,max", "--algorithm=dcfr", "--summary"]
+    if case == "turn4-wide":
+        return [f"--game={game}", board, oop, ip, "100", "400", "standard", str(iterations),
+                "click,max", "--algorithm=dcfr", "--summary"]
     return [f"--game={game}", board, oop, ip, "100", "400", "standard",
             str(iterations), "--algorithm=dcfr", "--summary"]

@@ -1,4 +1,4 @@
-// Run alternating Omaha CFR passes on CUDA and return strategy sums for exact CPU evaluation.
+// Train Omaha on CUDA, estimate best responses and export strategy sums for CPU verification.
 
 #pragma once
 
@@ -13,7 +13,9 @@ public:
                  const Runouts* cards, size_t cells, SolveStats& stats);
     ~GpuTraversal();
 
+    void reset();
     void iteration(float positive, float negative, float weight, bool clamp);
+    double estimate_exploitability(const Deals& root);
     void download(std::span<float> sums);
 
 private:

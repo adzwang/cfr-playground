@@ -4,6 +4,8 @@
 #include "card.hpp"
 
 #include <gtest/gtest.h>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -121,6 +123,7 @@ TEST(Training, DefaultsToDiscountedCfr) {
     const Spot spot{board, {"QsQh", "AsAh,JsJh"}, 100, 100, {100}};
     SolveConfig config;
     EXPECT_EQ(config.algorithm, Algorithm::DCFR);
+    EXPECT_EQ(config.averaging_exponent, 6);
     config.max_iterations = 20;
     config.algorithm = Algorithm::DCFR;
     const auto explicit_dcfr = solve(spot, config);
@@ -130,6 +133,33 @@ TEST(Training, DefaultsToDiscountedCfr) {
 
     config.linear_averaging = true;
     EXPECT_THROW(solve(spot, config), std::invalid_argument);
+}
+
+TEST(Training, DiscountedAverageUsesAgeSinceDelay) {
+    const Spot spot{board, {"QsQh", "AsAh,JsJh"}, 100, 100, {100}};
+    auto check = [&](int rounds, int delay, double gamma) {
+        SolveConfig config;
+        config.max_iterations = rounds;
+        config.averaging_delay = delay;
+        config.averaging_exponent = gamma;
+        return frequency(solve(spot, config), "root", "QsQh", "check");
+    };
+
+    // Changing gamma affects the average only. Isolate each strategy by
+    // delaying averaging until the very last iteration of a separate solve.
+    for (double gamma : {0., 1., 2., 3.5, 6., 8.}) {
+        double weighted = 0, total = 0;
+        for (int round = 3; round <= 12; round++) {
+            const double weight = std::pow(round - 2, gamma);
+            weighted += weight * check(round, round - 1, 2);
+            total += weight;
+        }
+        EXPECT_NEAR(check(12, 2, gamma), weighted / total, 1e-12) << gamma;
+    }
+
+    EXPECT_THROW(check(3, 0, -1), std::invalid_argument);
+    EXPECT_THROW(check(3, 0, std::numeric_limits<double>::infinity()), std::invalid_argument);
+    EXPECT_THROW(check(3, 0, std::numeric_limits<double>::quiet_NaN()), std::invalid_argument);
 }
 
 TEST(Training, DelayedLinearAverage) {

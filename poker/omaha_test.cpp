@@ -372,6 +372,29 @@ TEST_P(Omaha, FullSubsetRowsMatchEnumeration) {
     check_blockers_against_enumeration(spot);
 }
 
+TEST(OmahaExecution, LongIterationLimitPreservesEarlyFp32Averages) {
+    const Spot spot{board, {"QsQh3c4c", "AsAh3h4h,JsJh3h4h"}, 100, 100, {100}, {}, Game::PLO4};
+    SolveConfig config{.max_iterations = 50,
+                       .target_exploitability = 10.,
+                       .evaluation_interval = 50,
+                       .fp32 = true};
+    for (double gamma : {6., 8.}) {
+        config.averaging_exponent = gamma;
+        config.max_iterations = 50;
+        const auto reference = solve(spot, config);
+
+        // The raw sum of weights at this limit would overflow a float.
+        config.max_iterations = 1'000'000;
+        const auto scaled = solve(spot, config);
+        ASSERT_EQ(scaled.iterations, 50);
+        EXPECT_EQ(scaled.oop_ev, reference.oop_ev);
+        EXPECT_EQ(scaled.exploitability, reference.exploitability);
+    }
+
+    config.averaging_exponent = 1000;
+    EXPECT_THROW(solve(spot, config), std::invalid_argument);
+}
+
 TEST(OmahaExecution, ThreadCountPreservesEveryDecision) {
     Spot spot{"AcKd8c7h2c",
               {"KcQcQsJd9d5s,AhAdTs9s6h4d,KcJsTd9d6s5s:0.5",

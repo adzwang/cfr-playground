@@ -129,8 +129,7 @@ CUdeviceptr append(std::vector<T>& rows, const std::vector<T>& data) {
     return start;
 }
 
-// One upload can contain boards of both widths. Keep each array aligned
-// even when a 32-bit table follows an odd number of 16-bit entries.
+// One upload may mix all three formats. Align each new array independently.
 template <typename T>
 size_t append_indices(std::vector<std::byte>& bytes, const std::vector<T>& data, bool compact,
                       auto narrow) {
@@ -197,14 +196,19 @@ void BoardPlans::upload(std::span<const Deals* const> boards, int hero) {
         device.job.lists = int(plan.scans.segments.size());
         device.job.hands = int(plan.rows.size());
         device.prefix_count = plan.columns.size();
-        const bool compact = plan.scans.fits_compact_indices(board->initial[1 - hero].size());
-        device.job.compact = compact;
-        const auto columns = append_indices(packed, plan.columns, compact, [](int column) {
-            return static_cast<unsigned short>(column);
-        });
-        const auto queries = append_indices(packed, plan.queries, compact, [](Query q) {
-            return CompactQuery{short(q.weaker), short(q.weaker_or_tied), short(q.total)};
-        });
+        device.job.opponents = int(board->initial[1 - hero].size());
+        device.job.live = 1;  // Streamed jobs always scan their staged rows.
+        const auto format = plan.scans.query_format(device.job.opponents);
+        device.job.format = format;
+        const auto columns =
+            append_indices(packed, plan.columns, format != QueryFormat::Wide,
+                           [](int column) { return static_cast<unsigned short>(column); });
+        const auto queries =
+            format == QueryFormat::Packed
+                ? append_indices(packed, plan.queries, true, pack_query)
+                : append_indices(packed, plan.queries, format == QueryFormat::Compact, [](Query q) {
+                      return CompactQuery{short(q.weaker), short(q.weaker_or_tied), short(q.total)};
+                  });
         pending.push_back({&device, append(lists, plan.scans.segments), columns,
                            append(ranges, plan.rows), queries});
 

@@ -247,8 +247,10 @@ struct GpuTraversal::Impl {
     SolverKernels module;
     CUfunction descend = module.kernel("descend");
     CUfunction ascend = module.kernel("ascend");
+    CUfunction respond = module.kernel("respond");
     CUfunction deal = module.kernel("deal");
     CUfunction average = module.kernel("average");
+    CUfunction mark_live_rows = module.kernel("mark_live_rows");
     CUfunction scan = module.kernel("scan");
     CUfunction evaluate = module.kernel("evaluate");
 
@@ -262,6 +264,9 @@ struct GpuTraversal::Impl {
     size_t showdowns[2], pairs[2]{};
     Buffer<float> regrets, sums;
     std::unique_ptr<Buffer<float>> reach, values, prefix;
+    std::vector<float> initial;
+    std::vector<float> root_values;
+    std::vector<double> root_utilities;
 
     Impl(std::span<const Node> nodes, const Deals& deals, const Runouts* cards, size_t cells,
          SolveStats& stats)
@@ -291,7 +296,6 @@ struct GpuTraversal::Impl {
         }
 
         size_t prefixes = 0;
-        std::vector<float> initial;
         for (int p : {0, 1}) {
             initial.insert(initial.end(), deals.initial[p].begin(), deals.initial[p].end());
             if (bitsets) continue;
@@ -313,18 +317,29 @@ struct GpuTraversal::Impl {
         stats.gpu_bytes = bytes + regrets.bytes + sums.bytes + reach->bytes + values->bytes +
                           (prefix ? prefix->bytes : 0);
 
+        reset();
+    }
+
+    void reset() {
+        // Every other reach row, terminal flag and child value is overwritten
+        // by the next pass before it is read.
         regrets.clear();
         sums.clear();
         check(cuMemcpyHtoD(reach->address, initial.data(), initial.size() * sizeof(float)));
     }
 
-    void pass(int hero, float positive, float negative, float weight, int clamp) {
-        const CUdeviceptr maps = parents.count ? parents.at() : 0;
+    CUdeviceptr parent_map() const { return parents.count ? parents.at() : 0; }
+
+    void forward(CUdeviceptr weights) {
+        const auto maps = parent_map();
         for (const auto& level : levels) {
-            level.decisions.run_rows(descend, level.width, regrets.address, reach->address, maps);
+            level.decisions.run_rows(descend, level.width, weights, reach->address, maps);
             level.deals.run_rows(deal, level.deal_width, reach->address, maps);
         }
+    }
 
+    // Training and best response differ only in how they combine decisions.
+    void backward(int hero, auto combine) {
         if (bitsets)
             bitsets->run(hero, reach->address, values->address, stats);
         else
@@ -335,13 +350,39 @@ struct GpuTraversal::Impl {
             if (rows.count)
                 gpu::launch(average, index(rows.count), rows.at(), index(rows.count), links.at(),
                             values->address);
-            it->decisions.run_rows(ascend, it->width, hero, reach->address, values->address,
-                                   regrets.address, sums.address, positive, negative, weight, clamp,
-                                   maps);
+            combine(*it);
         }
     }
 
+    void pass(int hero, float positive, float negative, float weight, int clamp) {
+        forward(regrets.address);
+        backward(hero, [&](const DeviceLevel& level) {
+            level.decisions.run_rows(ascend, level.width, hero, reach->address, values->address,
+                                     regrets.address, sums.address, positive, negative, weight,
+                                     clamp, parent_map());
+        });
+    }
+
+    double best_response(const Deals& root, int hero) {
+        backward(hero, [&](const DeviceLevel& level) {
+            level.decisions.run_rows(respond, level.width, hero, values->address);
+        });
+
+        // The schedule stores the root at offset zero. Use the same initial
+        // weights and suit multiplicities as the double-precision evaluator.
+        root_values.resize(root.initial[hero].size());
+        check(
+            cuMemcpyDtoH(root_values.data(), values->address, root_values.size() * sizeof(float)));
+        root_utilities.assign(root_values.begin(), root_values.end());
+        return root.expect(root_utilities, Player(hero)) / root.normalizer;
+    }
+
     void evaluate_prefixes(int hero) {
+        // Refresh the flags on each descent, including best-response checks.
+        // A grid-stride loop covers larger schedules without a grid per batch.
+        const int count = index(jobs[hero].count);
+        gpu::launch(mark_live_rows, 32 * std::min(count, 65536), jobs[hero].at(), count,
+                    reach->address);
         for (const auto& batch : batches[hero]) {
             const auto start = jobs[hero].at(batch.first);
             launch_rows(scan, batch.scan_width, batch.scans, start, reach->address,
@@ -364,9 +405,21 @@ GpuTraversal::GpuTraversal(std::span<const Node> nodes, const Deals& deals, cons
 
 GpuTraversal::~GpuTraversal() = default;
 
+void GpuTraversal::reset() {
+    impl->reset();
+}
+
 void GpuTraversal::iteration(float positive, float negative, float weight, bool clamp) {
     for (int p : {0, 1})
         impl->pass(p, positive, negative, weight, clamp);
+}
+
+double GpuTraversal::estimate_exploitability(const Deals& root) {
+    // The average policy stays fixed for both responses, so share the descent.
+    impl->forward(impl->sums.address);
+    const double oop = impl->best_response(root, 0);
+    const double ip = impl->best_response(root, 1);
+    return (oop + ip) / 2;
 }
 
 void GpuTraversal::download(std::span<float> sums) {

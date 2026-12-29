@@ -148,6 +148,7 @@ int main(int argc, char** argv) try {
         SolveConfig config;
         config.max_iterations = iterations;
         config.algorithm = Algorithm::DCFR;
+        config.averaging_exponent = 2;  // Match this standalone experiment's quadratic weights.
         config.collect_strategies = false;
         config.threads = std::max(1, threads);
         config.suit_isomorphism = true;

@@ -82,7 +82,15 @@ library through Bazel. The regular solver and tests have no CUDA dependency.
 
 Run these commands on Linux with GNU time installed. The benchmark uses the
 same executable as the river CLI. Choose `turn4`, `turn5` or `turn6` for the
-small pot-only trees.
+small trees with pot-sized openings and `click,max` raises.
+
+The main deep turn cases `turn4-deep`, `turn5-deep` and `turn6-deep` use
+100 in the pot, 800 behind, half-pot and pot openings on the turn,
+`click,3x,max` raises and pot openings on the river. The weighted and
+other `-deep` variants use the same menu. `turn4-deep-sizes` expands the
+opening sizes. `turn4-deep-raises` keeps the full raise menu at 600 behind.
+`turn5-packed` and `turn6-ties` exercise packed indices and rank grouping
+respectively at 400 behind with `click,max` raises.
 
 ```sh
 bazel build //poker:turn

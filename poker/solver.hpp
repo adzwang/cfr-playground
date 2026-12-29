@@ -97,11 +97,12 @@ enum class Algorithm { CFRPlus, CFR, DCFR };
 
 struct SolveConfig {
     IterationCount max_iterations = 10000;
-    std::optional<double> target_exploitability;  // Fraction of the starting pot
-    IterationCount evaluation_interval = 100;
+    std::optional<double> target_exploitability;        // Fraction of the starting pot
+    std::optional<IterationCount> evaluation_interval;  // 10 with GPU screening, otherwise 100
     Algorithm algorithm = Algorithm::DCFR;
     IterationCount averaging_delay = 0;
-    bool linear_averaging = false;  // CFR and CFR+ only. DCFR uses quadratic weights.
+    bool linear_averaging = false;  // CFR and CFR+ only
+    double averaging_exponent = 6;  // DCFR strategy weight = (iteration - delay)^gamma
     bool collect_strategies = true;
     std::function<void(const Progress&)> on_progress;
     size_t threads = 1;              // Includes the caller. Flop and turn can split after a check.
@@ -113,6 +114,7 @@ struct SolveConfig {
     bool fp32 = false;           // Omaha training only. Evaluate and export in double precision.
     bool gpu_terminals = false;  // CUDA batches of Omaha folds and showdowns during FP32 training
     bool gpu_traversal = false;  // Keep the exact Omaha training passes on the GPU.
+    bool gpu_screening = true;   // Screen target checks during GPU traversal without a callback.
     bool estimate_only = false;  // Return sizing stats without allocating CFR arrays or training.
 };
 
@@ -121,11 +123,15 @@ struct SolveStats {
     std::array<size_t, 2> hands{};
     std::array<size_t, 2> policy_rows{};  // Private hands after any suit grouping
     size_t blocker_slots = 0;
-    size_t gpu_bytes = 0;  // Full traversal device buffers, excluding CUDA driver overhead
+    size_t gpu_bytes = 0;   // Full traversal device buffers, excluding CUDA driver overhead
+    size_t gpu_checks = 0;  // FP32 best-response estimates
+    size_t cpu_checks = 0;  // Double-precision best-response evaluations, including the final one
     size_t gpu_batches = 0;
-    size_t gpu_scans = 0;    // Opponent reach rows scanned across all terminal batches
-    size_t gpu_bitsets = 0;  // Terminal rows evaluated using PLO6 card masks
-    size_t gpu_pairs = 0;    // Fold and showdown outputs evaluated in one pass
+    size_t gpu_scans = 0;          // Scheduled prefix rows, including any skipped when empty
+    size_t gpu_bitsets = 0;        // Terminal rows evaluated using PLO6 card masks
+    bool gpu_rank_groups = false;  // PLO6 bitsets use rank comparisons across 32 hands
+    bool gpu_plan_reused = false;  // Fresh training on an already uploaded schedule
+    size_t gpu_pairs = 0;          // Fold and showdown outputs evaluated in one pass
     size_t gpu_folds = 0;
     size_t gpu_showdowns = 0;
     double iteration_seconds = 0;  // Training loop including best-response checkpoints
@@ -154,6 +160,11 @@ struct Result {
 // One iteration updates OOP, then IP, using the same chance selection.
 Result solve(const Spot& spot, const SolveConfig& config);
 Result solve(const Spot& spot, IterationCount iterations);
+
+// Train independently on one uploaded Omaha game. All runs must use GPU
+// traversal with identical threads, suit grouping, export and memory settings.
+// The plan and workspaces are released when this call returns.
+std::vector<Result> solve_gpu_sweep(const Spot& spot, std::span<const SolveConfig> configs);
 
 // In input order. With suit isomorphism enabled, equivalent Omaha river spots
 // share one training run within this call. Progress reports training only.

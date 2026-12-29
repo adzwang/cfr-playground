@@ -45,8 +45,12 @@ int main(int argc, char** argv) try {
     std::cout << "SMs=" << sms << " threads_per_SM=" << threads << '\n';
 
     for (const char* name :
-         {"descend", "deal", "scan", "evaluate", "evaluate_bitsets", "average", "ascend"}) {
-        const int block = std::string_view(name) == "evaluate_bitsets" ? 256 : 128;
+         {"descend", "deal", "mark_live_rows", "scan", "evaluate", "evaluate_bitsets",
+          "evaluate_rank_words", "average", "ascend", "respond"}) {
+        const int block = std::string_view(name) == "evaluate_bitsets" ||
+                                  std::string_view(name) == "evaluate_rank_words"
+                              ? 256
+                              : 128;
         const auto kernel = module.kernel(name);
         int blocks, registers, local;
         gpu::check(cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, block, 0));

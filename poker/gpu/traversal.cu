@@ -1,8 +1,15 @@
+__device__ float input_reach(ReachRow row, int hand, const float* reach, const unsigned* parents) {
+    if (row.parent_map >= 0)
+        hand = parents[row.parent_map + hand];
+    return reach[row.first + hand];
+}
+
 extern "C" __global__ void descend(const Decision* decisions, const float* regrets,
-                                    float* policy, float* reach) {
+                                    float* policy, float* reach, const unsigned* parents) {
     const Decision& node = decisions[blockIdx.y];
     const int width = node.hands[node.actor];
     for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < width; h += blockDim.x * gridDim.x) {
+        const float input = input_reach(node.reach, h, reach, parents);
         float total = 0;
         for (int a = 0; a < node.actions; a++)
             total += fmaxf(0.f, regrets[node.policy + a * width + h]);
@@ -12,14 +19,15 @@ extern "C" __global__ void descend(const Decision* decisions, const float* regre
             const float positive = fmaxf(0.f, regrets[node.policy + i]);
             const float prob = total > 0 ? positive / total : 1.f / node.actions;
             policy[node.policy + i] = prob;
-            reach[node.next_reach + i] = reach[node.reach + h] * prob;
+            reach[node.next_reach + i] = input * prob;
         }
     }
 }
 
 extern "C" __global__ void ascend(const Decision* decisions, int hero, const float* reach,
                                    const float* policy, float* values, float* regrets, float* sums,
-                                   float positive, float negative, float weight, int clamp) {
+                                   float positive, float negative, float weight, int clamp,
+                                   const unsigned* parents) {
     const Decision& node = decisions[blockIdx.y];
     const int width = node.hands[hero];
     for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < width; h += blockDim.x * gridDim.x) {
@@ -32,6 +40,7 @@ extern "C" __global__ void ascend(const Decision* decisions, int hero, const flo
         values[node.values[hero] + h] = value;
         if (node.actor != hero) continue;
 
+        const float input = input_reach(node.reach, h, reach, parents);
         for (int a = 0; a < node.actions; a++) {
             const int i = a * width + h;
             const int index = node.policy + i;
@@ -39,18 +48,15 @@ extern "C" __global__ void ascend(const Decision* decisions, int hero, const flo
             const float discounted = old * (old > 0 ? positive : negative);
             const float regret = discounted + values[node.children[hero] + i] - value;
             regrets[index] = clamp ? fmaxf(regret, 0.f) : regret;
-            sums[index] += weight * reach[node.reach + h] * policy[index];
+            sums[index] += weight * input * policy[index];
         }
     }
 }
 
-extern "C" __global__ void deal(const ChanceRow* rows, int count, const ChanceLink* links,
-                                 float* reach) {
-    const int id = blockIdx.x * blockDim.x + threadIdx.x;
-    if (id >= count) return;
-    const ChanceRow row = rows[id];
-    for (int i = row.first; i < row.end; i++)
-        reach[links[i].reach] = reach[row.reach];
+extern "C" __global__ void deal(const DealRow* deals, float* reach, const unsigned* parents) {
+    const DealRow row = deals[blockIdx.y];
+    for (int h = blockIdx.x * blockDim.x + threadIdx.x; h < row.hands; h += blockDim.x * gridDim.x)
+        reach[row.destination + h] = input_reach(row.source, h, reach, parents);
 }
 
 extern "C" __global__ void average(const ChanceRow* rows, int count, const ChanceLink* links,

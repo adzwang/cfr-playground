@@ -257,6 +257,17 @@ TEST(Gpu, TraversalMatchesExportedPoliciesAndCheckpoints) {
     const std::array cases = {
         Spot{"AcKc8c", {"AKQJ&ds", "QJT9&ds"}, 100, 100, {100}, {}, Game::PLO4},
         Spot{"AcKc8c7c", {"AKQJ9&ds", "QJT98&ds"}, 100, 250, {50, 100}, {2}, Game::PLO5},
+        // The same river follows several turn histories with different
+        // reaches. IP first acts after a check or either opening size.
+        // Called turn jams bypass those decisions and go to showdown.
+        Spot{"AcKd8c7h",
+             {"AsKsQhJh9d5d:0.7,AdKhQsJd9s5h,AhKcQcJhTs9c:0.2", "QdJsTc9h8s6d,QhJcTs9c8h6h:0.4"},
+             100,
+             400,
+             {50, 100},
+             {3},
+             Game::PLO6,
+             {50, 100}},
         Spot{"AcKd8c7h2c",
              {"AsKsQhJh9d5d:0.7,AdKhQsJd9s5h", "QdJsTc9h8s6d,QhJcTs9s8h6h"},
              100,

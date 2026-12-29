@@ -424,3 +424,63 @@ call and final teardown. No policy or game state was reused.
 |---|---:|---:|---:|---:|
 | turn4-deep | 533.69 → 263.82 | 269.87 (50.6%) | 1,775.96 → 1,184.44 | 591.53 (33.3%) |
 | turn6-deep | 644.71 → 355.56 | 289.15 (44.8%) | 2,105.18 → 1,338.38 | 766.81 (36.4%) |
+
+## First river decisions
+
+When the turn ends with chips behind, the GPU used to copy each surviving
+hand's reach into a new row for each river. Now each player's first river
+decision reads the matching turn hand directly. Both the forward action
+calculation and the reverse strategy update use that lookup. The GPU
+stores the hand mapping once per board and player. The betting history
+selects the turn reach row, so different lines still carry different
+weights. The reverse chance calculation keeps the same probabilities and
+addition order.
+
+A called turn all-in has no river decision. The deal kernel still copies
+the reaches needed by those showdown scans. It also handles flop-to-turn
+deals. A thread now copies one surviving child hand, with both players in
+the same launch at each depth. These copies reuse the hand mapping
+that the decisions read.
+
+### Time to 0.1% of pot on an RTX 3060
+
+The baseline at `74edbab` already embeds PTX. The first four cases use the same
+100-chip pot, 800 behind, half-pot and pot turn openings, 3× and maximum
+turn raises, and pot-sized river openings as above. The loop includes CPU
+best-response checks every 50 iterations. Process time includes setup
+and shutdown. All six cases matched the original full-precision EV and
+exploitability summaries at the same checkpoint.
+
+The first three rows use medians of four alternating pairs each. The
+wider weighted case uses two pairs. The last two rows use the larger
+betting menus described above, with only one pair each. Treat these as
+rough estimates. Savings use unrounded times.
+
+| Case | Iterations | Loop ms before → after | Saved ms (%) | Process ms before → after | Saved ms (%) | GPU MiB saved |
+|---|---:|---:|---:|---:|---:|---:|
+| turn4-deep | 100 | 492.56 → 444.62 | 47.94 (9.7%) | 905.73 → 831.48 | 74.26 (8.2%) | 11.31 |
+| turn5-deep | 100 | 785.96 → 746.79 | 39.17 (5.0%) | 1,231.03 → 1,177.66 | 53.37 (4.3%) | 13.91 |
+| turn6-deep | 100 | 759.87 → 722.25 | 37.62 (5.0%) | 1,187.43 → 1,150.16 | 37.27 (3.1%) | 10.24 |
+| turn4-weighted-deep | 150 | 6,555.62 → 5,987.35 | 568.27 (8.7%) | 7,525.40 → 6,875.48 | 649.92 (8.6%) | 47.46 |
+| turn4-deep-sizes | 200 | 6,049.21 → 5,576.78 | 472.43 (7.8%) | 6,876.52 → 6,315.84 | 560.67 (8.2%) | 42.19 |
+| turn4-deep-raises | 150 | 4,206.43 → 3,516.49 | 689.94 (16.4%) | 5,201.20 → 4,342.66 | 858.54 (16.5%) | 70.65 |
+
+Separate CUPTI traces of 35 iterations showed 700 → 210 deal launches
+in each of the three unweighted cases. The median time spent in the deal
+kernel fell from 16–18 ms to 1.6–2.1 ms over three pairs per case.
+The loop timings above exclude tracing.
+
+Save the previous CUDA executable as `/tmp/river-before`, then run the
+following from the repository root.
+
+```sh
+bazel build --config=cuda //poker:river
+bazel test --config=cuda //poker:gpu_test //poker/...
+compare=poker/benchmark/gpu/compare_traversal.py
+python3 -B "$compare" /tmp/river-before --iterations 500 --target 0.001 --interval 50 \
+    --cases turn4-deep turn5-deep turn6-deep --repeat 4 > /tmp/fusion-deep.csv
+python3 -B "$compare" /tmp/river-before --iterations 500 --target 0.001 --interval 50 \
+    --cases turn4-weighted-deep --repeat 2 > /tmp/fusion-weighted.csv
+python3 -B "$compare" /tmp/river-before --iterations 500 --target 0.001 --interval 50 \
+    --cases turn4-deep-sizes turn4-deep-raises --repeat 1 > /tmp/fusion-menus.csv
+```

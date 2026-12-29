@@ -61,6 +61,13 @@ struct Job {
     float fold_payoff;
 };
 
+// The first river decision for each seat reads a turn row through a
+// river-to-turn hand map. All other decision inputs are contiguous.
+struct ReachRow {
+    int first;
+    int parent_map;  // -1 for a contiguous row
+};
+
 // Child rows at a decision have the same width as their parent.
 // Only the acting player needs new reach rows after an action.
 struct Decision {
@@ -70,21 +77,26 @@ struct Decision {
     int actor;
     int actions;
     int policy;
-    int reach;
+    ReachRow reach;
     int next_reach;
+};
+
+// Deals without a fused decision need a contiguous child reach row.
+struct DealRow {
+    ReachRow source;
+    int destination;
+    int hands;
 };
 
 // A chance row belongs to one parent hand. Each link leads to one
 // surviving child group, with the same weight as Runouts::scatter.
 struct ChanceRow {
-    int reach;
     int value;
     int first;
     int end;
 };
 
 struct ChanceLink {
-    int reach;
     int value;
     float probability;
 };

@@ -93,6 +93,15 @@ With `--stats`, `gpu_bytes` counts explicit device buffers for full traversal.
 The benchmark rotates the three modes and reports process wall time including
 startup and a separate iteration time including evaluation checkpoints.
 
+In full traversal, each player's first river decision reads that hand's
+turn reach directly. For example, IP uses the same hand mapping after
+OOP checks or bets. The turn betting history determines the reach row.
+Later actions use the reach produced by that player's previous action.
+When a turn all-in is called, there is no river decision, so the GPU
+copies the surviving hands' reaches for the showdown scan. River
+probabilities still weight the values on the way back to the turn.
+See [first-decision fusion measurements](benchmark/gpu/PROFILE.md#first-river-decisions).
+
 Both modes share a blocker scan when consecutive leaves in a batch have
 the same board and opponent reach. For example, when hero faces a river
 bet, folding and calling both use the opponent's betting range. For each

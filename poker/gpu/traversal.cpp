@@ -7,6 +7,7 @@
 
 #include <deque>
 #include <limits>
+#include <unordered_map>
 
 namespace river::plo {
 namespace {
@@ -16,6 +17,7 @@ using gpu::check;
 using Kind = betting::Node::Kind;
 using Node = betting::ExecutionNode;
 using Pair = std::array<int, 2>;
+using Reaches = std::array<ReachRow, 2>;
 
 int index(size_t value) {
     if (value > std::numeric_limits<int>::max() - 128)
@@ -31,6 +33,8 @@ int allocate(int& end, size_t size) {
 
 struct Level {
     std::vector<Decision> decisions;
+    std::vector<DealRow> deals;
+    int deal_width = 0;
     std::array<std::vector<ChanceRow>, 2> chance;
     int width = 0;
 };
@@ -61,6 +65,8 @@ struct Schedule {
     BoardPlans& boards;
     std::deque<Level> levels;
     std::vector<ChanceLink> links;
+    std::vector<unsigned> parents;
+    std::unordered_map<const Runouts::Branch*, Pair> parent_offsets;
     std::array<Leaves, 2> leaves;
     int reaches = 0;
     Pair values{};
@@ -68,19 +74,37 @@ struct Schedule {
     Schedule(std::span<const Node> nodes, BoardPlans& boards, const Deals& root,
              const Runouts* runouts)
         : nodes(nodes), boards(boards) {
-        Pair reach{};
+        Reaches reach{};
         for (int p : {0, 1}) {
-            reach[p] = allocate(reaches, root.initial[p].size());
+            reach[p] = {allocate(reaches, root.initial[p].size()), -1};
             values[p] = index(root.initial[p].size());
         }
         visit(nodes.front(), root, runouts, nullptr, 0, reach, {});
     }
 
+    // A public card always maps the same surviving hands to the same parent
+    // hands. Only the base of the reach row depends on the betting history.
+    Pair parent_maps(const Runouts::Branch& card) {
+        auto [entry, added] = parent_offsets.try_emplace(&card);
+        if (added) {
+            for (int p : {0, 1}) {
+                entry->second[p] = index(parents.size());
+                const auto& map = card.parent[p];
+                index(parents.size() + map.size());
+                parents.insert(parents.end(), map.begin(), map.end());
+            }
+        }
+        return entry->second;
+    }
+
     void visit(const Node& node, const Deals& board, const Runouts* cards,
-               const Runouts::Branch* branch, size_t depth, Pair reach, Pair value) {
+               const Runouts::Branch* branch, size_t depth, Reaches reach, Pair value) {
+        if (node.kind != Kind::Decision && (reach[0].parent_map >= 0 || reach[1].parent_map >= 0))
+            throw std::logic_error("Only decisions can consume mapped river reaches");
+
         if (node.kind == Kind::Fold || node.kind == Kind::Showdown) {
             for (int p : {0, 1})
-                leaves[p].append(boards.get(&board, p), node, p, reach[1 - p], value[p]);
+                leaves[p].append(boards.get(&board, p), node, p, reach[1 - p].first, value[p]);
             return;
         }
 
@@ -110,7 +134,9 @@ struct Schedule {
         level.decisions.push_back(decision);
 
         for (int a = 0; a < decision.actions; a++) {
-            reach[actor] = decision.next_reach + a * decision.hands[actor];
+            // The actor has now produced a river row. The other seat can
+            // still need its turn row after a check or any opening bet.
+            reach[actor] = {decision.next_reach + a * decision.hands[actor], -1};
             for (int p : {0, 1})
                 value[p] = decision.children[p] + a * decision.hands[p];
             visit(nodes[node.first_child + a], board, cards, branch, depth + 1, reach, value);
@@ -118,7 +144,7 @@ struct Schedule {
     }
 
     void chance(Level& level, const Node& child, const Deals& board, const Runouts& cards,
-                size_t depth, Pair reach, Pair value) {
+                size_t depth, Reaches reach, Pair value) {
         // Invert child -> parent maps once. One GPU thread then combines a
         // parent's children in CPU scatter order without atomic additions.
         Pair first{};
@@ -126,7 +152,7 @@ struct Schedule {
             auto& rows = level.chance[p];
             first[p] = index(rows.size());
             for (int h = 0; h < index(board.initial[p].size()); h++)
-                rows.push_back({reach[p] + h, value[p] + h, 0, 0});
+                rows.push_back({value[p] + h, 0, 0});
 
             for (const auto& card : cards.branches) {
                 for (auto h : card.parent[p])
@@ -141,15 +167,27 @@ struct Schedule {
         }
 
         for (const auto& card : cards.branches) {
-            Pair next_reach{}, next_value{};
+            // Turn all-ins go straight to a blocker scan. Flop deals can
+            // lead to another chance node. Gather contiguous rows for both.
+            const bool fuse = !card.next && child.kind == Kind::Decision;
+            const Pair maps = parent_maps(card);
+            Reaches next_reach{};
+            Pair next_value{};
             for (int p : {0, 1}) {
                 const auto& parent = card.parent[p];
-                next_reach[p] = allocate(reaches, parent.size());
+                const ReachRow source{reach[p].first, maps[p]};
+                if (fuse) {
+                    next_reach[p] = source;
+                } else {
+                    const int start = allocate(reaches, parent.size());
+                    next_reach[p] = {start, -1};
+                    level.deals.push_back({source, start, index(parent.size())});
+                    level.deal_width = std::max(level.deal_width, index(parent.size()));
+                }
                 next_value[p] = allocate(values[p], parent.size());
                 for (int h = 0; h < index(parent.size()); h++) {
                     auto& row = level.chance[p][first[p] + parent[h]];
-                    links[row.end++] = {next_reach[p] + h, next_value[p] + h,
-                                        float(card.probability[p][h])};
+                    links[row.end++] = {next_value[p] + h, float(card.probability[p][h])};
                 }
             }
             visit(child, card.deals, card.next.get(), &card, depth + 1, next_reach, next_value);
@@ -169,21 +207,22 @@ struct Table {
 
     CUdeviceptr at(size_t i = 0) const { return data->address + i * sizeof(T); }
     size_t bytes() const { return count * sizeof(T); }
+
+    template <typename... Args>
+    void run_rows(CUfunction kernel, int width, Args... args) const {
+        // CUDA's y dimension has a maximum of 65,535 rows per launch.
+        for (size_t i = 0; i < count; i += 65535) {
+            const int batch = std::min<size_t>(65535, count - i);
+            launch_rows(kernel, width, batch, at(i), args...);
+        }
+    }
 };
 
 struct DeviceLevel {
     Table<Decision> decisions;
+    Table<DealRow> deals;
     Table<ChanceRow> chance[2];
-    int width;
-
-    template <typename... Args>
-    void run(CUfunction kernel, Args... args) const {
-        // CUDA's y dimension has a maximum of 65,535 rows per launch.
-        for (size_t i = 0; i < decisions.count; i += 65535) {
-            const int count = std::min<size_t>(65535, decisions.count - i);
-            launch_rows(kernel, width, count, decisions.at(i), args...);
-        }
-    }
+    int width, deal_width;
 };
 
 }  // namespace
@@ -201,6 +240,7 @@ struct GpuTraversal::Impl {
     BoardPlans boards;
     std::vector<DeviceLevel> levels;
     Table<ChanceLink> links;
+    Table<unsigned> parents;
     Table<Job> jobs[2];
     std::vector<BlockerBatch> batches[2];
     size_t showdowns[2], pairs[2]{};
@@ -214,13 +254,16 @@ struct GpuTraversal::Impl {
         Schedule schedule(nodes, boards, deals, cards);
         levels.resize(schedule.levels.size());
         links.upload(schedule.links);
-        size_t bytes = boards.bytes() + links.bytes();
+        parents.upload(schedule.parents);
+        size_t bytes = boards.bytes() + links.bytes() + parents.bytes();
         for (size_t i = 0; i < levels.size(); i++) {
             auto& level = levels[i];
             const auto& host = schedule.levels[i];
             level.width = host.width;
+            level.deal_width = host.deal_width;
             level.decisions.upload(host.decisions);
-            bytes += level.decisions.bytes();
+            level.deals.upload(host.deals);
+            bytes += level.decisions.bytes() + level.deals.bytes();
             for (int p : {0, 1}) {
                 level.chance[p].upload(host.chance[p]);
                 bytes += level.chance[p].bytes();
@@ -254,13 +297,11 @@ struct GpuTraversal::Impl {
     }
 
     void pass(int hero, float positive, float negative, float weight, int clamp) {
+        const CUdeviceptr maps = parents.count ? parents.at() : 0;
         for (const auto& level : levels) {
-            level.run(descend, regrets.address, policy.address, reach->address);
-            for (const auto& rows : level.chance) {
-                if (rows.count)
-                    gpu::launch(deal, index(rows.count), rows.at(), index(rows.count), links.at(),
-                                reach->address);
-            }
+            level.decisions.run_rows(descend, level.width, regrets.address, policy.address,
+                                     reach->address, maps);
+            level.deals.run_rows(deal, level.deal_width, reach->address, maps);
         }
 
         for (const auto& batch : batches[hero]) {
@@ -277,8 +318,9 @@ struct GpuTraversal::Impl {
             if (rows.count)
                 gpu::launch(average, index(rows.count), rows.at(), index(rows.count), links.at(),
                             values->address);
-            it->run(ascend, hero, reach->address, policy.address, values->address, regrets.address,
-                    sums.address, positive, negative, weight, clamp);
+            it->decisions.run_rows(ascend, it->width, hero, reach->address, policy.address,
+                                   values->address, regrets.address, sums.address, positive,
+                                   negative, weight, clamp, maps);
         }
         stats.gpu_batches += batches[hero].size();
         stats.gpu_showdowns += showdowns[hero];
